@@ -146,8 +146,9 @@ pub struct AppState {
     pub search_active: bool,
     pub search_query: String,
 
-    /// Code pane viewing toggles
+    /// Code & AI pane viewing toggles
     pub zoom_code: bool,
+    pub zoom_ai_drawer: bool,
     pub pre_zoom_focus: FocusPane,
     pub wrap_code: bool,
     pub expand_full_symbol: bool,
@@ -224,6 +225,7 @@ impl AppState {
             search_active: false,
             search_query: String::new(),
             zoom_code: false,
+            zoom_ai_drawer: false,
             pre_zoom_focus: FocusPane::Map,
             wrap_code: false,
             expand_full_symbol: false,
@@ -1099,6 +1101,38 @@ impl AppState {
 
     pub fn pan_code_horizontal(&mut self, delta: isize) {
         self.code_h_scroll = (self.code_h_scroll as isize + delta).clamp(0, 300) as usize;
+        self.dirty = true;
+    }
+
+    pub fn scroll_ai_drawer(&mut self, delta: isize) {
+        if delta < 0 {
+            self.qa_follow_tail = false;
+            self.qa_scroll = self.qa_scroll.saturating_sub(delta.unsigned_abs());
+        } else if delta > 0 {
+            self.qa_follow_tail = false;
+            self.qa_scroll = self.qa_scroll.saturating_add(delta as usize);
+        }
+        self.dirty = true;
+    }
+
+    pub fn toggle_zoom_ai_drawer(&mut self) {
+        if !self.ai_drawer_open {
+            self.ai_drawer_open = true;
+            self.ai_input_active = true;
+        }
+        if !self.zoom_ai_drawer {
+            self.pre_zoom_focus = self.focus;
+            self.zoom_code = false;
+            self.zoom_ai_drawer = true;
+            self.focus = FocusPane::AiDrawer;
+        } else {
+            self.zoom_ai_drawer = false;
+            self.focus = if self.ai_input_active {
+                FocusPane::AiDrawer
+            } else {
+                self.pre_zoom_focus
+            };
+        }
         self.dirty = true;
     }
 }

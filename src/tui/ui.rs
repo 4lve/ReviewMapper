@@ -34,27 +34,31 @@ pub fn render(f: &mut Frame, state: &mut AppState) {
 
     render_header(f, state, outer[0]);
 
-    let main_area = if state.ai_drawer_open {
-        let split = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
-            .split(outer[1]);
-        render_ai_drawer(f, state, split[1]);
-        split[0]
+    if state.ai_drawer_open && state.zoom_ai_drawer {
+        render_ai_drawer(f, state, outer[1]);
     } else {
-        outer[1]
-    };
+        let main_area = if state.ai_drawer_open {
+            let split = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Percentage(68), Constraint::Percentage(32)])
+                .split(outer[1]);
+            render_ai_drawer(f, state, split[1]);
+            split[0]
+        } else {
+            outer[1]
+        };
 
-    if state.zoom_code {
-        render_code_pane(f, state, main_area);
-    } else {
-        let panes = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Percentage(36), Constraint::Percentage(64)])
-            .split(main_area);
+        if state.zoom_code {
+            render_code_pane(f, state, main_area);
+        } else {
+            let panes = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Percentage(36), Constraint::Percentage(64)])
+                .split(main_area);
 
-        render_map_pane(f, state, panes[0]);
-        render_code_pane(f, state, panes[1]);
+            render_map_pane(f, state, panes[0]);
+            render_code_pane(f, state, panes[1]);
+        }
     }
 
     render_footer(f, state, outer[2]);
@@ -229,7 +233,16 @@ fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
         ));
     }
 
-    if state.zoom_code {
+    if state.zoom_ai_drawer && state.ai_drawer_open {
+        tab_spans.push(Span::raw(" "));
+        tab_spans.push(Span::styled(
+            " [Z]AI-FULL ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(COLOR_PURPLE)
+                .add_modifier(Modifier::BOLD),
+        ));
+    } else if state.zoom_code {
         tab_spans.push(Span::raw(" "));
         tab_spans.push(Span::styled(
             " [z]ZOOM ",
@@ -1301,22 +1314,6 @@ fn render_ai_drawer(f: &mut Frame, state: &mut AppState, area: Rect) {
         .map(|i| i.name.as_str())
         .unwrap_or("none");
 
-    let block = Block::default()
-        .title(format!(
-            " {focus_dot}AI Context Drawer ({}) — anchored to `{focused_sym}`  [PgUp/Dn] scroll  [Esc/Esc or ?] close ",
-            state.ai_backend_name
-        ))
-        .borders(Borders::ALL)
-        .border_type(border_type)
-        .border_style(Style::default().fg(border_color));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(2), Constraint::Length(2)])
-        .split(inner);
-
     let mut lines: Vec<Line> = Vec::new();
     if state.qa_history.is_empty() {
         lines.push(Line::from(Span::styled(
@@ -1351,13 +1348,48 @@ fn render_ai_drawer(f: &mut Frame, state: &mut AppState, area: Rect) {
         }
     }
 
-    let total_visual_lines = count_wrapped_lines(&lines, chunks[0].width as usize);
-    let max_scroll = total_visual_lines.saturating_sub(chunks[0].height as usize);
+    let inner_w = area.width.saturating_sub(2) as usize;
+    let history_h = area.height.saturating_sub(4) as usize;
+    let total_visual_lines = count_wrapped_lines(&lines, inner_w);
+    let max_scroll = total_visual_lines.saturating_sub(history_h);
     if state.qa_follow_tail {
         state.qa_scroll = max_scroll;
-    } else {
-        state.qa_scroll = state.qa_scroll.min(max_scroll);
+    } else if state.qa_scroll >= max_scroll {
+        state.qa_scroll = max_scroll;
+        state.qa_follow_tail = true;
     }
+
+    let scroll_tag = if max_scroll > 0 {
+        let top = (state.qa_scroll + 1).min(total_visual_lines);
+        let bot = (state.qa_scroll + history_h.max(1)).min(total_visual_lines);
+        format!(" [{top}-{bot}/{total_visual_lines}]")
+    } else {
+        String::new()
+    };
+    let full_tag = if state.zoom_ai_drawer { " [FULL]" } else { "" };
+    let hint = if state.ai_input_active {
+        "[↑/↓ PgUp/Dn Ctrl+u/d] scroll  [F2] fullscreen  [Esc] nav"
+    } else if state.focus == FocusPane::AiDrawer {
+        "[j/k Ctrl+u/d G] scroll  [z] fullscreen  [i] ask  [Esc] back"
+    } else {
+        "[Tab] focus  [Z] fullscreen  [?] close"
+    };
+
+    let block = Block::default()
+        .title(format!(
+            " {focus_dot}AI Context Drawer ({}) — `{focused_sym}`{full_tag}{scroll_tag}  {hint} ",
+            state.ai_backend_name
+        ))
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(Style::default().fg(border_color));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(2), Constraint::Length(2)])
+        .split(inner);
 
     let history_widget = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
@@ -1631,7 +1663,9 @@ fn render_help_modal(f: &mut Frame, scroll: &mut usize) {
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from("  C                   Run / re-run AI concept split & risk flags (cached)"),
-        Line::from("  ?  (PgUp/Dn scroll) Toggle anchored AI Q&A drawer (read-only repo)"),
+        Line::from("  ?                   Toggle anchored AI Q&A drawer (read-only repo)"),
+        Line::from("  Z / F2 (or z in AI) Fullscreen AI Context Drawer (Esc/z exits)"),
+        Line::from("  ↑/↓ Ctrl+u/d PgUp/Dn Scroll AI drawer (works while typing too!)"),
         Line::from("  H                   Send symbol anchor + note to live `hc` terminal"),
         Line::from("  q / Ctrl+c          Quit (reviewed state persists automatically)"),
     ];
@@ -2039,7 +2073,7 @@ mod tests {
             pending: false,
         });
 
-        let backend = TestBackend::new(80, 36);
+        let backend = TestBackend::new(130, 36);
         let mut terminal = Terminal::new(backend).unwrap();
         terminal.draw(|f| render(f, &mut app)).unwrap();
 
@@ -2056,5 +2090,23 @@ mod tests {
             screen.contains("END_SENTINEL"),
             "Expected END_SENTINEL to be visible in AI drawer tail, got:\n{screen}"
         );
+
+        // Scroll up to top and toggle fullscreen AI drawer
+        app.scroll_ai_drawer(-100);
+        app.toggle_zoom_ai_drawer();
+        assert!(app.zoom_ai_drawer);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        let buf2 = terminal.backend().buffer();
+        let screen2: String = (0..buf2.area.height)
+            .map(|y| {
+                (0..buf2.area.width)
+                    .map(|x| buf2[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen2.contains("[Z]AI-FULL"));
+        assert!(screen2.contains("[FULL]"));
+        assert!(screen2.contains("Bullet 0:"));
     }
 }

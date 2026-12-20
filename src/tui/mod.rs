@@ -288,13 +288,29 @@ fn handle_key(
                 app.ai_input_active = false;
                 app.focus = FocusPane::AiDrawer;
             }
+            KeyCode::F(2) => {
+                app.toggle_zoom_ai_drawer();
+            }
+            KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::ALT) => {
+                app.toggle_zoom_ai_drawer();
+            }
+            KeyCode::Up => {
+                app.scroll_ai_drawer(-1);
+            }
+            KeyCode::Down => {
+                app.scroll_ai_drawer(1);
+            }
             KeyCode::PageUp => {
-                app.qa_follow_tail = false;
-                app.qa_scroll = app.qa_scroll.saturating_sub(5);
+                app.scroll_ai_drawer(-8);
             }
             KeyCode::PageDown => {
-                app.qa_follow_tail = false;
-                app.qa_scroll = app.qa_scroll.saturating_add(5);
+                app.scroll_ai_drawer(8);
+            }
+            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.scroll_ai_drawer(-10);
+            }
+            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.scroll_ai_drawer(10);
             }
             KeyCode::Enter => {
                 let q = app.ai_input.trim().to_string();
@@ -348,19 +364,25 @@ fn handle_key(
                 app.subgraph_focus = None;
                 app.rebuild_rows();
                 app.status_toast = Some("Exited subgraph focus mode".into());
+            } else if app.zoom_ai_drawer {
+                app.zoom_ai_drawer = false;
             } else if app.zoom_code {
                 app.zoom_code = false;
                 app.focus = app.pre_zoom_focus;
             } else if app.ai_drawer_open {
                 app.ai_drawer_open = false;
                 app.ai_input_active = false;
+                app.zoom_ai_drawer = false;
                 if app.focus == FocusPane::AiDrawer {
                     app.focus = FocusPane::Map;
                 }
             }
         }
         KeyCode::Tab => {
-            if app.zoom_code {
+            if app.zoom_ai_drawer {
+                app.zoom_ai_drawer = false;
+                app.focus = FocusPane::Map;
+            } else if app.zoom_code {
                 app.zoom_code = false;
                 app.focus = FocusPane::Map;
             } else {
@@ -424,24 +446,38 @@ fn handle_key(
             app.rebuild_rows();
         }
         KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.scroll_code(15);
+            if app.focus == FocusPane::AiDrawer && app.ai_drawer_open {
+                app.scroll_ai_drawer(12);
+            } else {
+                app.scroll_code(15);
+            }
         }
         KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-            app.scroll_code(-15);
+            if app.focus == FocusPane::AiDrawer && app.ai_drawer_open {
+                app.scroll_ai_drawer(-12);
+            } else {
+                app.scroll_code(-15);
+            }
         }
         KeyCode::Char('u') => {
             app.unreviewed_only = !app.unreviewed_only;
             app.rebuild_rows();
         }
         KeyCode::Char('z') => {
-            if !app.zoom_code {
+            if app.focus == FocusPane::AiDrawer && app.ai_drawer_open {
+                app.toggle_zoom_ai_drawer();
+            } else if !app.zoom_code {
                 app.pre_zoom_focus = app.focus;
+                app.zoom_ai_drawer = false;
                 app.zoom_code = true;
                 app.focus = FocusPane::Code;
             } else {
                 app.zoom_code = false;
                 app.focus = app.pre_zoom_focus;
             }
+        }
+        KeyCode::Char('Z') | KeyCode::F(2) => {
+            app.toggle_zoom_ai_drawer();
         }
         KeyCode::Char('c') => {
             app.toggle_collapse_all_groups();
@@ -511,6 +547,7 @@ fn handle_key(
             if app.ai_drawer_open {
                 app.ai_drawer_open = false;
                 app.ai_input_active = false;
+                app.zoom_ai_drawer = false;
                 if app.focus == FocusPane::AiDrawer {
                     app.focus = FocusPane::Code;
                 }
@@ -531,23 +568,29 @@ fn handle_key(
             };
             bridge.trigger_herdr_list();
         }
-        KeyCode::PageDown => app.scroll_code(20),
-        KeyCode::PageUp => app.scroll_code(-20),
+        KeyCode::PageDown => {
+            if app.focus == FocusPane::AiDrawer && app.ai_drawer_open {
+                app.scroll_ai_drawer(12);
+            } else {
+                app.scroll_code(20);
+            }
+        }
+        KeyCode::PageUp => {
+            if app.focus == FocusPane::AiDrawer && app.ai_drawer_open {
+                app.scroll_ai_drawer(-12);
+            } else {
+                app.scroll_code(-20);
+            }
+        }
         KeyCode::Char('j') | KeyCode::Down => match app.focus {
             FocusPane::Map => app.move_selection(1),
             FocusPane::Code => app.scroll_code(1),
-            FocusPane::AiDrawer => {
-                app.qa_follow_tail = false;
-                app.qa_scroll = app.qa_scroll.saturating_add(1);
-            }
+            FocusPane::AiDrawer => app.scroll_ai_drawer(1),
         },
         KeyCode::Char('k') | KeyCode::Up => match app.focus {
             FocusPane::Map => app.move_selection(-1),
             FocusPane::Code => app.scroll_code(-1),
-            FocusPane::AiDrawer => {
-                app.qa_follow_tail = false;
-                app.qa_scroll = app.qa_scroll.saturating_sub(1);
-            }
+            FocusPane::AiDrawer => app.scroll_ai_drawer(-1),
         },
         KeyCode::Char(' ') => {
             if app.focus == FocusPane::Map {
@@ -558,6 +601,8 @@ fn handle_key(
                 } else {
                     app.toggle_selected_group();
                 }
+            } else if app.focus == FocusPane::AiDrawer && app.ai_drawer_open {
+                app.scroll_ai_drawer(12);
             } else {
                 app.scroll_code(15);
             }
