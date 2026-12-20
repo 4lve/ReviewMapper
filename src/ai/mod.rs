@@ -1,0 +1,374 @@
+pub mod cli;
+pub mod herdr;
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread;
+
+use anyhow::Result;
+use serde::Deserialize;
+
+use crate::model::{
+    AiChapter, AiEnrichment, DiffLineKind, ImpactCategory, ItemId, ReviewMap, RiskFlag,
+    RiskSeverity,
+};
+use crate::tui::state::HerdrTerminal;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiBackendKind {
+    Auto,
+    Agy,
+    Claude,
+    Disabled,
+}
+
+pub trait AiBackend: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn cluster_and_flag(&self, map: &ReviewMap) -> Result<AiEnrichment>;
+    fn ask_anchored(&self, map: &ReviewMap, item_id: ItemId, question: &str) -> Result<String>;
+}
+
+pub fn create_backend(kind: AiBackendKind) -> Option<Arc<dyn AiBackend>> {
+    match kind {
+        AiBackendKind::Disabled => None,
+        AiBackendKind::Agy => Some(Arc::new(cli::AgyBackend::new())),
+        AiBackendKind::Claude => Some(Arc::new(cli::ClaudeBackend::new())),
+        AiBackendKind::Auto => {
+            if cli::binary_exists("agy") {
+                Some(Arc::new(cli::AgyBackend::new()))
+            } else if cli::binary_exists("claude") {
+                Some(Arc::new(cli::ClaudeBackend::new()))
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Messages sent from background AI / herdr-core worker threads back to the TUI event loop.
+pub enum WorkerEvent {
+    ClusterDone(Result<AiEnrichment, String>),
+    QaDone {
+        qa_index: usize,
+        result: Result<String, String>,
+    },
+    HerdrTerminals(Result<Vec<HerdrTerminal>, String>),
+    HerdrSent(Result<String, String>),
+}
+
+pub struct AsyncBridge {
+    backend: Option<Arc<dyn AiBackend>>,
+    tx: Sender<WorkerEvent>,
+    rx: Receiver<WorkerEvent>,
+}
+
+impl AsyncBridge {
+    pub fn new(backend: Option<Arc<dyn AiBackend>>) -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self { backend, tx, rx }
+    }
+
+    pub fn backend_name(&self) -> String {
+        self.backend
+            .as_ref()
+            .map(|b| b.name().to_string())
+            .unwrap_or_else(|| "none".to_string())
+    }
+
+    pub fn try_recv(&self) -> Option<WorkerEvent> {
+        self.rx.try_recv().ok()
+    }
+
+    pub fn trigger_cluster(&self, map: ReviewMap) {
+        let tx = self.tx.clone();
+        let Some(backend) = self.backend.clone() else {
+            let _ = tx.send(WorkerEvent::ClusterDone(Err(
+                "No AI backend found (install `agy` or `claude`, or pass --ai)".into(),
+            )));
+            return;
+        };
+        thread::spawn(move || {
+            let res = backend.cluster_and_flag(&map).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(WorkerEvent::ClusterDone(res));
+        });
+    }
+
+    pub fn trigger_qa(&self, map: ReviewMap, item_id: ItemId, question: String, qa_index: usize) {
+        let tx = self.tx.clone();
+        let Some(backend) = self.backend.clone() else {
+            let _ = tx.send(WorkerEvent::QaDone {
+                qa_index,
+                result: Err("No AI backend available (install `agy` or `claude`)".into()),
+            });
+            return;
+        };
+        thread::spawn(move || {
+            let res = backend
+                .ask_anchored(&map, item_id, &question)
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(WorkerEvent::QaDone {
+                qa_index,
+                result: res,
+            });
+        });
+    }
+
+    pub fn trigger_herdr_list(&self) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = herdr::list_terminals().map_err(|e| format!("{e:#}"));
+            let _ = tx.send(WorkerEvent::HerdrTerminals(res));
+        });
+    }
+
+    pub fn trigger_herdr_send(
+        &self,
+        terminal_id: String,
+        map: ReviewMap,
+        item_id: ItemId,
+        note: String,
+    ) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = herdr::send_symbol_context(&terminal_id, &map, item_id, &note)
+                .map(|()| format!("Sent anchored note to hc terminal `{terminal_id}`"))
+                .map_err(|e| format!("{e:#}"));
+            let _ = tx.send(WorkerEvent::HerdrSent(res));
+        });
+    }
+}
+
+pub const CLUSTER_JSON_SCHEMA: &str = r#"{
+  "type": "object",
+  "properties": {
+    "chapters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "title": { "type": "string" },
+          "intent": { "type": "string" },
+          "item_ids": { "type": "array", "items": { "type": "integer" } }
+        },
+        "required": ["title", "intent", "item_ids"]
+      }
+    },
+    "risk_flags": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "item_id": { "type": "integer" },
+          "severity": { "type": "string", "enum": ["high", "medium", "low"] },
+          "reason": { "type": "string" }
+        },
+        "required": ["item_id", "severity", "reason"]
+      }
+    }
+  },
+  "required": ["chapters", "risk_flags"]
+}"#;
+
+#[derive(Debug, Deserialize)]
+struct RawClusterResponse {
+    #[serde(default)]
+    chapters: Vec<RawChapter>,
+    #[serde(default)]
+    risk_flags: Vec<RawRiskFlag>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawChapter {
+    title: String,
+    intent: String,
+    item_ids: Vec<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawRiskFlag {
+    item_id: usize,
+    severity: RiskSeverity,
+    reason: String,
+}
+
+pub fn build_cluster_prompt(map: &ReviewMap) -> String {
+    let mut out = String::new();
+    out.push_str(
+        "You are organizing a code review map for a human engineer reading real Rust code.\n\
+         Group the changed symbols below into 3 to 7 concise intent-based chapters (in logical review order)\n\
+         and flag only genuinely risky items (concurrency, persistence/IO, error handling, public API breaks, subtle invariants)\n\
+         with a 1-line reason (max 90 chars). Do NOT write prose outside the JSON schema.\n\n",
+    );
+    out.push_str(&format!(
+        "Target: {} ({} files, {} items, +{} -{}, crates: {})\n\n",
+        map.target.title,
+        map.stats.total_files,
+        map.stats.total_items,
+        map.stats.total_additions,
+        map.stats.total_deletions,
+        map.stats.crates_touched.join(", ")
+    ));
+    out.push_str("Items (id | cat | change | kind | qualified_name | delta | callers/callees | signals):\n");
+
+    // Cap manifest size on giant PRs while always prioritizing API & CoreLogic
+    let mut included = 0usize;
+    for &id in &map.reading_order {
+        let item = &map.items[id];
+        if included >= 160 && item.category.is_noise() {
+            continue;
+        }
+        if included >= 220 {
+            break;
+        }
+        included += 1;
+        let sig = item
+            .new_signature
+            .as_deref()
+            .or(item.old_signature.as_deref())
+            .unwrap_or("");
+        let sig_short: String = sig.chars().take(100).collect();
+        let signals = if item.signals.is_empty() {
+            String::new()
+        } else {
+            format!(" | signals: {}", item.signals.join("; "))
+        };
+        let ext = if item.unchanged_callers.is_empty() {
+            String::new()
+        } else {
+            format!(" | ext_callers: {}", item.unchanged_callers.len())
+        };
+        out.push_str(&format!(
+            "- id={} | {} | {} | {} | {} | +{}/-{} | callers={:?} callees={:?}{}{} | sig: {}\n",
+            item.id,
+            item.category.title(),
+            item.change_kind.badge(),
+            item.kind.short_tag(),
+            item.qualified_name,
+            item.additions,
+            item.deletions,
+            &item.callers[..item.callers.len().min(6)],
+            &item.callees[..item.callees.len().min(6)],
+            ext,
+            signals,
+            sig_short
+        ));
+    }
+
+    if included < map.items.len() {
+        out.push_str(&format!(
+            "\n({} additional low-priority/test items omitted)\n",
+            map.items.len() - included
+        ));
+    }
+
+    out
+}
+
+pub fn build_anchored_qa_prompt(map: &ReviewMap, item_id: ItemId, question: &str) -> String {
+    let Some(item) = map.item(item_id) else {
+        return question.to_string();
+    };
+
+    let mut out = String::new();
+    out.push_str(
+        "Answer the human code reviewer's question directly and concisely (max ~12 lines).\n\
+         Stay strictly anchored to the code diff and call-graph context below. Prefer concrete code/behavior facts over filler prose.\n\n",
+    );
+    out.push_str(&format!(
+        "PR/Commit: {}\nSymbol: {} ({}, {}, {})\nFile: {}\n",
+        map.target.title,
+        item.qualified_name,
+        item.kind.short_tag(),
+        item.change_kind.badge(),
+        item.category.title(),
+        item.file_path
+    ));
+
+    if !item.callers.is_empty() {
+        let names: Vec<&str> = item
+            .callers
+            .iter()
+            .take(10)
+            .filter_map(|&cid| map.item(cid).map(|i| i.qualified_name.as_str()))
+            .collect();
+        out.push_str(&format!("Changed callers: {}\n", names.join(", ")));
+    }
+    if !item.callees.is_empty() {
+        let names: Vec<&str> = item
+            .callees
+            .iter()
+            .take(10)
+            .filter_map(|&cid| map.item(cid).map(|i| i.qualified_name.as_str()))
+            .collect();
+        out.push_str(&format!("Changed callees: {}\n", names.join(", ")));
+    }
+    if !item.unchanged_callers.is_empty() {
+        out.push_str("Unchanged external callers (blast radius):\n");
+        for ext in item.unchanged_callers.iter().take(6) {
+            out.push_str(&format!(
+                "  - {}:{}  {}\n",
+                ext.file_path, ext.line, ext.snippet
+            ));
+        }
+    }
+
+    out.push_str("\nSymbol diff:\n```diff\n");
+    for dl in item.diff_lines.iter().take(180) {
+        let prefix = match dl.kind {
+            DiffLineKind::Added => '+',
+            DiffLineKind::Removed => '-',
+            DiffLineKind::Context => ' ',
+        };
+        out.push(prefix);
+        out.push_str(&dl.text);
+        out.push('\n');
+    }
+    if item.diff_lines.len() > 180 {
+        out.push_str("... (diff truncated)\n");
+    }
+    out.push_str("```\n\n");
+    out.push_str(&format!("Reviewer question: {question}\n"));
+
+    // Keep unused import happy if needed
+    let _ = ImpactCategory::ApiAndTypes;
+    out
+}
+
+pub fn parse_enrichment_json(backend: &str, raw_json: &str, item_count: usize) -> Result<AiEnrichment> {
+    let parsed: RawClusterResponse = serde_json::from_str(raw_json)?;
+
+    let chapters = parsed
+        .chapters
+        .into_iter()
+        .map(|c| AiChapter {
+            title: c.title,
+            intent: c.intent,
+            item_ids: c
+                .item_ids
+                .into_iter()
+                .filter(|&id| id < item_count)
+                .collect(),
+        })
+        .filter(|c| !c.item_ids.is_empty())
+        .collect();
+
+    let mut risk_flags = HashMap::new();
+    for rf in parsed.risk_flags {
+        if rf.item_id < item_count {
+            risk_flags.insert(
+                rf.item_id,
+                RiskFlag {
+                    severity: rf.severity,
+                    reason: rf.reason,
+                },
+            );
+        }
+    }
+
+    Ok(AiEnrichment {
+        backend: backend.to_string(),
+        chapters,
+        risk_flags,
+    })
+}
