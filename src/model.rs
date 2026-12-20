@@ -378,7 +378,13 @@ pub struct AiEnrichment {
 pub struct AiChapter {
     pub title: String,
     pub intent: String,
+    #[serde(default)]
+    pub depends_on: Vec<usize>,
     pub item_ids: Vec<ItemId>,
+    /// Number of items at the end of `item_ids` that were deterministically attached
+    /// (covering tests, same-container helpers, file ripples) rather than listed directly by AI.
+    #[serde(default)]
+    pub attached_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

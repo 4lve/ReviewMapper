@@ -21,6 +21,7 @@ use ratatui::widgets::ListState;
 
 use crate::ai::{AiBackendKind, AsyncBridge, WorkerEvent, create_backend};
 use crate::model::ReviewMap;
+use crate::state_store::save_cached_concepts;
 use crate::tui::state::{
     AppState, CodeViewTarget, FocusPane, GroupMode, LinkChoice, MapRow, ModalState, QaEntry,
 };
@@ -143,14 +144,24 @@ fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) -> bool {
             WorkerEvent::ClusterDone(Ok(enrichment)) => {
                 let chap_count = enrichment.chapters.len();
                 let risk_count = enrichment.risk_flags.len();
+                save_cached_concepts(&app.map, &enrichment);
                 app.ai = Some(enrichment);
                 app.ai_clustering = false;
+                app.concepts_enabled = true;
+                app.concept_focus = None;
                 // Do NOT yank the user out of their current view mode mid-review!
                 app.ai_status_msg = Some(format!(
-                    "AI enriched: {chap_count} intent chapters, {risk_count} risk flags — press [2] for Chapters"
+                    "AI split into {chap_count} concepts, {risk_count} risk flags (cached) — press [3] for Concepts"
                 ));
-                if app.group_mode == GroupMode::Chapters {
+                if app.group_mode == GroupMode::Concepts {
                     app.rebuild_rows();
+                    // Land on Concept #1 header so the Concept Overview shows right away!
+                    if !app.rows.is_empty() {
+                        app.selected_row = 0;
+                        *app.map_list_state.offset_mut() = 0;
+                        app.map_list_state.select(Some(0));
+                        app.move_selection(0);
+                    }
                 }
             }
             WorkerEvent::ClusterDone(Err(err)) => {
@@ -324,11 +335,15 @@ fn handle_key(
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::F(1) => app.modal = ModalState::Help { scroll: 0 },
         KeyCode::Esc => {
-            // Clear active search, subgraph focus, zoom, or AI drawer cleanly in normal mode
+            // Clear active search, concept focus, subgraph focus, zoom, or AI drawer cleanly
             if !app.search_query.is_empty() {
                 app.search_query.clear();
                 app.rebuild_rows();
                 app.status_toast = Some("Cleared search filter".into());
+            } else if app.concept_focus.is_some() {
+                app.concept_focus = None;
+                app.rebuild_rows();
+                app.status_toast = Some("Exited concept focus mode".into());
             } else if app.subgraph_focus.is_some() {
                 app.subgraph_focus = None;
                 app.rebuild_rows();
@@ -371,12 +386,30 @@ fn handle_key(
             app.rebuild_rows();
         }
         KeyCode::Char('3') => {
+            app.group_mode = GroupMode::Concepts;
+            app.rebuild_rows();
+            if app.concepts_enabled && app.ai.is_some() && !app.rows.is_empty() {
+                // Start cleanly on Concept #1 header so its Concept Overview appears
+                if app.selected_concept_header().is_none()
+                    && matches!(app.rows.first(), Some(MapRow::GroupHeader { concept_index: Some(_), .. }))
+                {
+                    app.selected_row = 0;
+                    *app.map_list_state.offset_mut() = 0;
+                    app.map_list_state.select(Some(0));
+                    app.move_selection(0);
+                }
+            }
+        }
+        KeyCode::Char('4') => {
             app.group_mode = GroupMode::Crate;
             app.rebuild_rows();
         }
-        KeyCode::Char('4') => {
+        KeyCode::Char('5') => {
             app.group_mode = GroupMode::Files;
             app.rebuild_rows();
+        }
+        KeyCode::Char('a') if app.group_mode == GroupMode::Concepts => {
+            toggle_or_start_concepts(app, bridge);
         }
         KeyCode::Char('n') => {
             app.hide_noise = !app.hide_noise;
@@ -453,6 +486,16 @@ fn handle_key(
                     let line = it.new_line_range.or(it.old_line_range).map(|(s, _)| s).unwrap_or(1);
                     (app.map.target.repo_root.join(&it.file_path), line)
                 }),
+                Some(CodeViewTarget::ConceptOverview(ci)) => app
+                    .ai
+                    .as_ref()
+                    .and_then(|ai| ai.chapters.get(*ci))
+                    .and_then(|ch| ch.item_ids.first().copied())
+                    .and_then(|id| app.map.item(id))
+                    .map(|it| {
+                        let line = it.new_line_range.or(it.old_line_range).map(|(s, _)| s).unwrap_or(1);
+                        (app.map.target.repo_root.join(&it.file_path), line)
+                    }),
                 Some(CodeViewTarget::ExternalCaller {
                     file_path,
                     focus_line,
@@ -462,14 +505,7 @@ fn handle_key(
             };
         }
         KeyCode::Char('C') => {
-            if !app.ai_clustering {
-                app.ai_clustering = true;
-                app.ai_status_msg = Some(format!(
-                    "Running {} intent clustering & risk analysis in background…",
-                    app.ai_backend_name
-                ));
-                bridge.trigger_cluster(Arc::clone(&app.map));
-            }
+            start_ai_concept_clustering(app, bridge);
         }
         KeyCode::Char('?') => {
             if app.ai_drawer_open {
@@ -515,14 +551,25 @@ fn handle_key(
         },
         KeyCode::Char(' ') => {
             if app.focus == FocusPane::Map {
-                app.toggle_selected_group();
+                if app.group_mode == GroupMode::Concepts
+                    && (!app.concepts_enabled || app.ai.is_none())
+                {
+                    toggle_or_start_concepts(app, bridge);
+                } else {
+                    app.toggle_selected_group();
+                }
             } else {
                 app.scroll_code(15);
             }
         }
         KeyCode::Enter => match app.focus {
             FocusPane::Map => {
-                if matches!(app.rows.get(app.selected_row), Some(MapRow::GroupHeader { .. })) {
+                if app.group_mode == GroupMode::Concepts
+                    && (!app.concepts_enabled || app.ai.is_none())
+                {
+                    toggle_or_start_concepts(app, bridge);
+                } else if matches!(app.rows.get(app.selected_row), Some(MapRow::GroupHeader { .. }))
+                {
                     app.toggle_selected_group();
                 } else {
                     app.focus = FocusPane::Code;
@@ -650,4 +697,36 @@ fn handle_herdr_modal_key(app: &mut AppState, bridge: &AsyncBridge, key: KeyEven
             bridge.trigger_herdr_send(term_id, Arc::clone(&app.map), item_id, note);
         }
     }
+}
+
+fn start_ai_concept_clustering(app: &mut AppState, bridge: &AsyncBridge) {
+    if app.ai_clustering {
+        return;
+    }
+    app.concepts_enabled = true;
+    app.ai_clustering = true;
+    app.ai_status_msg = Some(format!(
+        "Splitting changes into ordered concepts with {} in background…",
+        app.ai_backend_name
+    ));
+    bridge.trigger_cluster(Arc::clone(&app.map));
+}
+
+fn toggle_or_start_concepts(app: &mut AppState, bridge: &AsyncBridge) {
+    if app.ai_clustering {
+        app.status_toast = Some("AI concept clustering is already running in background…".into());
+        return;
+    }
+    if app.ai.is_none() {
+        start_ai_concept_clustering(app, bridge);
+        return;
+    }
+    app.concepts_enabled = !app.concepts_enabled;
+    if !app.concepts_enabled {
+        app.concept_focus = None;
+        app.status_toast = Some("AI Concepts paused (press [a] or [Enter] to re-enable)".into());
+    } else {
+        app.status_toast = Some("AI Concepts enabled (press [C] to re-cluster)".into());
+    }
+    app.rebuild_rows();
 }

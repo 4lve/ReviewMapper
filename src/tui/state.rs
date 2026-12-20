@@ -5,12 +5,13 @@ use ratatui::widgets::ListState;
 
 use crate::git::read_file_at_target;
 use crate::model::{AiEnrichment, BlastRadiusRef, DiffLineKind, ImpactCategory, ItemId, ReviewMap};
-use crate::state_store::{load_reviewed_items, save_reviewed_items};
+use crate::state_store::{load_cached_concepts, load_reviewed_items, save_reviewed_items};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupMode {
     Impact,
     Chapters,
+    Concepts,
     Crate,
     Files,
 }
@@ -20,15 +21,17 @@ impl GroupMode {
         match self {
             GroupMode::Impact => "1:Impact",
             GroupMode::Chapters => "2:Chapters",
-            GroupMode::Crate => "3:Crate",
-            GroupMode::Files => "4:Files",
+            GroupMode::Concepts => "3:Concepts",
+            GroupMode::Crate => "4:Crate",
+            GroupMode::Files => "5:Files",
         }
     }
 
-    pub fn all() -> [GroupMode; 4] {
+    pub fn all() -> [GroupMode; 5] {
         [
             GroupMode::Impact,
             GroupMode::Chapters,
+            GroupMode::Concepts,
             GroupMode::Crate,
             GroupMode::Files,
         ]
@@ -52,6 +55,7 @@ pub enum MapRow {
         item_ids: Vec<ItemId>,
         reviewed_count: usize,
         collapsed: bool,
+        concept_index: Option<usize>,
     },
     Item {
         id: ItemId,
@@ -63,6 +67,8 @@ pub enum MapRow {
 pub enum CodeViewTarget {
     /// Focused symbol diff from the ReviewMap.
     Item(ItemId),
+    /// Code-grounded overview card for an AI Concept header in `3:Concepts`.
+    ConceptOverview(usize),
     /// Read-only revision-exact context view of an unchanged external blast-radius caller!
     ExternalCaller {
         from_item: ItemId,
@@ -125,6 +131,8 @@ pub struct AppState {
     pub ai: Option<AiEnrichment>,
     pub ai_backend_name: String,
     pub ai_clustering: bool,
+    pub concepts_enabled: bool,
+    pub concept_focus: Option<usize>,
     pub ai_status_msg: Option<String>,
 
     pub group_mode: GroupMode,
@@ -173,6 +181,8 @@ pub struct AppState {
 impl AppState {
     pub fn new(map: ReviewMap, ai_backend_name: String) -> Self {
         let reviewed = load_reviewed_items(&map);
+        let cached_ai = load_cached_concepts(&map);
+        let has_cached_ai = cached_ai.is_some();
         let mut collapsed_groups = HashSet::new();
 
         // Auto-collapse noise groups on large diffs ONLY when non-noise items exist!
@@ -183,13 +193,27 @@ impl AppState {
         }
 
         let restored_count = reviewed.len();
+        let startup_msg = match (restored_count, &cached_ai) {
+            (r, Some(ai)) if r > 0 => Some(format!(
+                "Restored {r} reviewed items & {} cached concepts ([3] Concepts)",
+                ai.chapters.len()
+            )),
+            (_, Some(ai)) => Some(format!(
+                "Loaded {} cached AI concepts for this diff — press [3] for Concepts",
+                ai.chapters.len()
+            )),
+            (r, None) if r > 0 => Some(format!("Restored {r} reviewed items from cache")),
+            _ => None,
+        };
+
         let mut state = Self {
             map: Arc::new(map),
-            ai: None,
+            ai: cached_ai,
             ai_backend_name,
             ai_clustering: false,
-            ai_status_msg: (restored_count > 0)
-                .then(|| format!("Restored {restored_count} reviewed items from cache")),
+            concepts_enabled: has_cached_ai,
+            concept_focus: None,
+            ai_status_msg: startup_msg,
             group_mode: GroupMode::Impact,
             focus: FocusPane::Map,
             hide_noise: false,
@@ -239,7 +263,19 @@ impl AppState {
         match &self.code_view {
             Some(CodeViewTarget::Item(id)) => Some(*id),
             Some(CodeViewTarget::ExternalCaller { from_item, .. }) => Some(*from_item),
+            Some(CodeViewTarget::ConceptOverview(ci)) => self
+                .ai
+                .as_ref()
+                .and_then(|ai| ai.chapters.get(*ci))
+                .and_then(|ch| ch.item_ids.first().copied()),
             None => self.selected_map_item_id(),
+        }
+    }
+
+    pub fn selected_concept_header(&self) -> Option<usize> {
+        match self.rows.get(self.selected_row) {
+            Some(MapRow::GroupHeader { concept_index, .. }) => *concept_index,
+            _ => None,
         }
     }
 
@@ -250,9 +286,9 @@ impl AppState {
         }
     }
 
-    /// Returns the subtitle/intent of the currently selected chapter (if in Chapters mode).
+    /// Returns the subtitle/intent of the currently selected chapter or concept.
     pub fn active_chapter_banner(&self) -> Option<(String, String)> {
-        if self.group_mode != GroupMode::Chapters {
+        if !matches!(self.group_mode, GroupMode::Chapters | GroupMode::Concepts) {
             return None;
         }
         for idx in (0..=self.selected_row.min(self.rows.len().saturating_sub(1))).rev() {
@@ -289,6 +325,13 @@ impl AppState {
             s
         });
 
+        let concept_set: Option<HashSet<ItemId>> = self.concept_focus.and_then(|ci| {
+            self.ai
+                .as_ref()
+                .and_then(|ai| ai.chapters.get(ci))
+                .map(|ch| ch.item_ids.iter().copied().collect())
+        });
+
         let visible_ids: Vec<ItemId> = self
             .map
             .reading_order
@@ -300,6 +343,11 @@ impl AppState {
                 };
                 if let Some(sub) = &subgraph_set {
                     if !sub.contains(&id) {
+                        return false;
+                    }
+                }
+                if let Some(cset) = &concept_set {
+                    if !cset.contains(&id) {
                         return false;
                     }
                 }
@@ -355,60 +403,36 @@ impl AppState {
                         continue;
                     }
                     let key = format!("cat:{}", cat.title());
-                    self.push_group(&mut rows, key, cat.title().to_string(), None, ids);
+                    self.push_group(&mut rows, key, cat.title().to_string(), None, ids, None);
                 }
             }
             GroupMode::Chapters => {
+                // Deterministic AST/module chapters — always instant, zero AI required!
                 let visible_set: HashSet<ItemId> = visible_ids.iter().copied().collect();
                 let mut covered: HashSet<ItemId> = HashSet::new();
 
-                if let Some(ai) = &self.ai {
-                    for (idx, chapter) in ai.chapters.iter().enumerate() {
-                        let ids: Vec<ItemId> = chapter
-                            .item_ids
-                            .iter()
-                            .copied()
-                            .filter(|id| visible_set.contains(id))
-                            .collect();
-                        if ids.is_empty() {
-                            continue;
-                        }
-                        for &id in &ids {
-                            covered.insert(id);
-                        }
-                        let key = format!("chap:ai:{idx}");
-                        self.push_group(
-                            &mut rows,
-                            key,
-                            format!("★ {}", chapter.title),
-                            Some(chapter.intent.clone()),
-                            ids,
-                        );
+                for (idx, chapter) in self.map.deterministic_chapters.iter().enumerate() {
+                    let ids: Vec<ItemId> = chapter
+                        .item_ids
+                        .iter()
+                        .copied()
+                        .filter(|id| visible_set.contains(id))
+                        .collect();
+                    if ids.is_empty() {
+                        continue;
                     }
-                } else {
-                    // Deterministic connected-component chapters work with ZERO AI!
-                    for (idx, chapter) in self.map.deterministic_chapters.iter().enumerate() {
-                        let ids: Vec<ItemId> = chapter
-                            .item_ids
-                            .iter()
-                            .copied()
-                            .filter(|id| visible_set.contains(id))
-                            .collect();
-                        if ids.is_empty() {
-                            continue;
-                        }
-                        for &id in &ids {
-                            covered.insert(id);
-                        }
-                        let key = format!("chap:det:{idx}");
-                        self.push_group(
-                            &mut rows,
-                            key,
-                            chapter.title.clone(),
-                            Some(chapter.subtitle.clone()),
-                            ids,
-                        );
+                    for &id in &ids {
+                        covered.insert(id);
                     }
+                    let key = format!("chap:det:{idx}");
+                    self.push_group(
+                        &mut rows,
+                        key,
+                        chapter.title.clone(),
+                        Some(chapter.subtitle.clone()),
+                        ids,
+                        None,
+                    );
                 }
 
                 let ungrouped: Vec<ItemId> = visible_ids
@@ -423,7 +447,72 @@ impl AppState {
                         "Tests, Ripples & Other".into(),
                         None,
                         ungrouped,
+                        None,
                     );
+                }
+            }
+            GroupMode::Concepts => {
+                // Dedicated AI Concept Split tab: only populated when enabled & clustered.
+                if self.concepts_enabled {
+                    if let Some(ai) = &self.ai {
+                        let visible_set: HashSet<ItemId> = visible_ids.iter().copied().collect();
+                        let mut covered: HashSet<ItemId> = HashSet::new();
+
+                        for (idx, chapter) in ai.chapters.iter().enumerate() {
+                            if self.concept_focus.is_some_and(|fc| fc != idx) {
+                                continue;
+                            }
+                            let ids: Vec<ItemId> = chapter
+                                .item_ids
+                                .iter()
+                                .copied()
+                                .filter(|id| visible_set.contains(id))
+                                .collect();
+                            if ids.is_empty() {
+                                continue;
+                            }
+                            for &id in &ids {
+                                covered.insert(id);
+                            }
+                            let key = format!("concept:{idx}");
+                            let dep_note = if chapter.depends_on.is_empty() {
+                                String::new()
+                            } else {
+                                let deps: Vec<String> = chapter
+                                    .depends_on
+                                    .iter()
+                                    .map(|d| format!("#{}", d + 1))
+                                    .collect();
+                                format!(" [builds on {}]", deps.join(", "))
+                            };
+                            self.push_group(
+                                &mut rows,
+                                key,
+                                format!("{}. {}", idx + 1, chapter.title),
+                                Some(format!("{}{dep_note}", chapter.intent)),
+                                ids,
+                                Some(idx),
+                            );
+                        }
+
+                        if self.concept_focus.is_none() {
+                            let ungrouped: Vec<ItemId> = visible_ids
+                                .iter()
+                                .copied()
+                                .filter(|id| !covered.contains(id))
+                                .collect();
+                            if !ungrouped.is_empty() {
+                                self.push_group(
+                                    &mut rows,
+                                    "concept:other".into(),
+                                    "Other / Uncategorized".into(),
+                                    Some("Standalone config/docs or unclustered items".into()),
+                                    ungrouped,
+                                    None,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             GroupMode::Crate => {
@@ -436,7 +525,7 @@ impl AppState {
                 }
                 for (crate_name, ids) in by_crate {
                     let key = format!("crate:{crate_name}");
-                    self.push_group(&mut rows, key, crate_name, None, ids);
+                    self.push_group(&mut rows, key, crate_name, None, ids, None);
                 }
             }
             GroupMode::Files => {
@@ -449,7 +538,7 @@ impl AppState {
                 }
                 for (path, ids) in by_file {
                     let key = format!("file:{path}");
-                    self.push_group(&mut rows, key, path, None, ids);
+                    self.push_group(&mut rows, key, path, None, ids, None);
                 }
             }
         }
@@ -497,17 +586,31 @@ impl AppState {
     }
 
     fn sync_code_view_to_selection(&mut self) {
-        if let Some(MapRow::Item { id }) = self.rows.get(self.selected_row) {
-            let needs_update = match &self.code_view {
-                Some(CodeViewTarget::Item(cur)) => *cur != *id,
-                Some(CodeViewTarget::ExternalCaller { .. }) => false,
-                None => true,
-            };
-            if needs_update {
-                self.code_view = Some(CodeViewTarget::Item(*id));
-                self.code_scroll = 0;
-                self.code_h_scroll = 0;
+        match self.rows.get(self.selected_row) {
+            Some(MapRow::Item { id }) => {
+                let needs_update = match &self.code_view {
+                    Some(CodeViewTarget::Item(cur)) => *cur != *id,
+                    Some(CodeViewTarget::ExternalCaller { .. }) => false,
+                    Some(CodeViewTarget::ConceptOverview(_)) | None => true,
+                };
+                if needs_update {
+                    self.code_view = Some(CodeViewTarget::Item(*id));
+                    self.code_scroll = 0;
+                    self.code_h_scroll = 0;
+                }
             }
+            Some(MapRow::GroupHeader {
+                concept_index: Some(ci),
+                ..
+            }) => {
+                let needs_update = !matches!(self.code_view, Some(CodeViewTarget::ConceptOverview(cur)) if cur == *ci);
+                if needs_update {
+                    self.code_view = Some(CodeViewTarget::ConceptOverview(*ci));
+                    self.code_scroll = 0;
+                    self.code_h_scroll = 0;
+                }
+            }
+            _ => {}
         }
     }
 
@@ -518,6 +621,7 @@ impl AppState {
         title: String,
         subtitle: Option<String>,
         ids: Vec<ItemId>,
+        concept_index: Option<usize>,
     ) {
         let collapsed = self.collapsed_groups.contains(&key);
         let reviewed_count = ids.iter().filter(|id| self.reviewed.contains(id)).count();
@@ -528,6 +632,7 @@ impl AppState {
             item_ids: ids.clone(),
             reviewed_count,
             collapsed,
+            concept_index,
         });
         if !collapsed {
             for id in ids {
@@ -560,11 +665,7 @@ impl AppState {
         let next = (self.selected_row as isize + delta).clamp(0, max_idx) as usize;
         self.selected_row = next;
         self.map_list_state.select(Some(next));
-        if let Some(MapRow::Item { id }) = self.rows.get(next) {
-            self.code_view = Some(CodeViewTarget::Item(*id));
-            self.code_scroll = 0;
-            self.code_h_scroll = 0;
-        }
+        self.sync_code_view_to_selection();
         self.dirty = true;
     }
 
@@ -578,6 +679,7 @@ impl AppState {
                 if matches!(self.rows[idx], MapRow::GroupHeader { .. }) {
                     self.selected_row = idx;
                     self.map_list_state.select(Some(idx));
+                    self.sync_code_view_to_selection();
                     self.dirty = true;
                     return;
                 }
@@ -587,6 +689,7 @@ impl AppState {
                 if matches!(self.rows[idx], MapRow::GroupHeader { .. }) {
                     self.selected_row = idx;
                     self.map_list_state.select(Some(idx));
+                    self.sync_code_view_to_selection();
                     self.dirty = true;
                     return;
                 }
@@ -791,6 +894,15 @@ impl AppState {
                 self.search_query.clear();
                 need_rebuild = true;
             }
+            if self.concept_focus.is_some()
+                && !self
+                    .rows
+                    .iter()
+                    .any(|r| matches!(r, MapRow::Item { id } if *id == target_id))
+            {
+                self.concept_focus = None;
+                need_rebuild = true;
+            }
             if self.subgraph_focus.is_some()
                 && !self
                     .rows
@@ -915,6 +1027,32 @@ impl AppState {
     }
 
     pub fn toggle_subgraph_focus(&mut self) {
+        if self.concept_focus.is_some() {
+            self.concept_focus = None;
+            self.status_toast = Some("Exited concept focus mode".into());
+            self.rebuild_rows();
+            return;
+        }
+        // In `3:Concepts`, pressing `f` on a Concept header isolates JUST that concept!
+        if self.group_mode == GroupMode::Concepts {
+            if let Some(ci) = self.selected_concept_header() {
+                let title = self
+                    .ai
+                    .as_ref()
+                    .and_then(|ai| ai.chapters.get(ci))
+                    .map(|c| c.title.clone())
+                    .unwrap_or_default();
+                self.concept_focus = Some(ci);
+                self.collapsed_groups.remove(&format!("concept:{ci}"));
+                self.status_toast = Some(format!(
+                    "Focused Concept #{}: `{title}` (press [f] or [Esc] to show all concepts)",
+                    ci + 1
+                ));
+                self.rebuild_rows();
+                return;
+            }
+        }
+
         if self.subgraph_focus.is_some() {
             self.subgraph_focus = None;
             self.status_toast = Some("Exited subgraph focus mode".into());
@@ -944,6 +1082,12 @@ impl AppState {
                         i.diff_lines.len()
                     }
                 })
+                .unwrap_or(0),
+            Some(CodeViewTarget::ConceptOverview(ci)) => self
+                .ai
+                .as_ref()
+                .and_then(|ai| ai.chapters.get(*ci))
+                .map(|ch| ch.item_ids.len() + 20)
                 .unwrap_or(0),
             Some(CodeViewTarget::ExternalCaller { lines, .. }) => lines.len(),
             None => 0,

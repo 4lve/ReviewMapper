@@ -61,6 +61,10 @@ pub fn render(f: &mut Frame, state: &mut AppState) {
 
     // Overlays / modals (take mutable access to persisted ListState inside modal)
     let area = f.area();
+    let focused_sym_name = state
+        .current_item_id()
+        .and_then(|id| state.map.item(id).map(|i| i.qualified_name.clone()))
+        .unwrap_or_else(|| "selection".to_string());
     match &mut state.modal {
         ModalState::None => {}
         ModalState::Help { scroll } => render_help_modal(f, scroll),
@@ -83,18 +87,9 @@ pub fn render(f: &mut Frame, state: &mut AppState) {
             if !terminals.is_empty() {
                 list_state.select(Some((*selected_terminal).min(terminals.len() - 1)));
             }
-            let sym_name = state
-                .code_view
-                .as_ref()
-                .and_then(|cv| match cv {
-                    CodeViewTarget::Item(id) | CodeViewTarget::ExternalCaller { from_item: id, .. } => {
-                        state.map.item(*id).map(|i| i.qualified_name.as_str())
-                    }
-                })
-                .unwrap_or("selection");
             render_herdr_modal(
                 f,
-                sym_name,
+                &focused_sym_name,
                 terminals,
                 list_state,
                 note_input,
@@ -211,6 +206,18 @@ fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
         COLOR_ORANGE,
     ));
 
+    if let Some(ci) = state.concept_focus {
+        let total = state.ai.as_ref().map(|a| a.chapters.len()).unwrap_or(0);
+        tab_spans.push(Span::raw(" "));
+        tab_spans.push(Span::styled(
+            format!(" [f]CONCEPT {}/{total} ", ci + 1),
+            Style::default()
+                .fg(Color::Black)
+                .bg(COLOR_PURPLE)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
     if state.subgraph_focus.is_some() {
         tab_spans.push(Span::raw(" "));
         tab_spans.push(Span::styled(
@@ -276,10 +283,19 @@ fn render_map_pane(f: &mut Frame, state: &mut AppState, area: Rect) {
     } else {
         BorderType::Plain
     };
-    let title = if focused {
-        " ● Review Map "
+    let focus_dot = if focused { "● " } else { "" };
+    let title = if state.group_mode == GroupMode::Concepts {
+        if state.concepts_enabled {
+            if let Some(ai) = &state.ai {
+                format!(" {focus_dot}Concepts ({})  [a]off [C]re-run ", ai.chapters.len())
+            } else {
+                format!(" {focus_dot}Concepts ")
+            }
+        } else {
+            format!(" {focus_dot}Concepts (OFF) ")
+        }
     } else {
-        " Review Map "
+        format!(" {focus_dot}Review Map ")
     };
 
     let chapter_banner = state.active_chapter_banner();
@@ -291,6 +307,12 @@ fn render_map_pane(f: &mut Frame, state: &mut AppState, area: Rect) {
         .border_style(Style::default().fg(border_color));
     let inner = outer.inner(area);
     f.render_widget(outer, area);
+
+    // Dedicated activation / loading / paused state inside `3:Concepts`
+    if state.group_mode == GroupMode::Concepts && (!state.concepts_enabled || state.ai.is_none()) {
+        render_concepts_prompt_card(f, state, inner);
+        return;
+    }
 
     let list_area = if let Some((title, intent)) = chapter_banner {
         let split = Layout::default()
@@ -498,6 +520,9 @@ fn render_code_pane(f: &mut Frame, state: &AppState, area: Rect) {
     match view {
         CodeViewTarget::Item(id) => {
             render_item_code_pane(f, state, *id, area, border_color, border_type, focused)
+        }
+        CodeViewTarget::ConceptOverview(ci) => {
+            render_concept_overview_pane(f, state, *ci, area, border_color, border_type, focused)
         }
         CodeViewTarget::ExternalCaller {
             from_item,
@@ -778,6 +803,387 @@ fn render_item_code_pane(
         code_para = code_para.wrap(Wrap { trim: false });
     }
     f.render_widget(code_para, chunks[1]);
+}
+
+fn render_concepts_prompt_card(f: &mut Frame, state: &AppState, area: Rect) {
+    let mut lines: Vec<Line> = vec![Line::from("")];
+
+    if state.ai_clustering {
+        lines.push(Line::from(vec![
+            Span::styled(
+                " ⟳ AI CONCEPT SPLIT RUNNING ",
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(COLOR_YELLOW)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Analyzing {} items across {} files with `{}`…",
+                state.map.stats.total_items,
+                state.map.stats.total_files,
+                state.ai_backend_name
+            ),
+            Style::default().fg(Color::White),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Related changes will be grouped into ordered concepts (foundations → logic → wiring → tests) and cached automatically.",
+            Style::default().fg(COLOR_MUTED),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Tip: You can keep reviewing in [1]Impact, [2]Chapters, or [5]Files while this runs.",
+            Style::default().fg(COLOR_CYAN),
+        )));
+    } else if let Some(ai) = &state.ai {
+        lines.push(Line::from(Span::styled(
+            " AI CONCEPT SPLIT — PAUSED ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(COLOR_MUTED)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "{} cached concepts ready (generated by `{}`).",
+                ai.chapters.len(),
+                ai.backend
+            ),
+            Style::default().fg(Color::White),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("[Enter]", Style::default().fg(COLOR_GREEN).add_modifier(Modifier::BOLD)),
+            Span::raw(" or "),
+            Span::styled("[a]", Style::default().fg(COLOR_GREEN).add_modifier(Modifier::BOLD)),
+            Span::raw("  Enable AI Concepts"),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled("[C]", Style::default().fg(COLOR_YELLOW).add_modifier(Modifier::BOLD)),
+            Span::raw("           Re-run & refresh concepts"),
+        ]));
+    } else if state.ai_backend_name == "none" {
+        lines.push(Line::from(Span::styled(
+            " AI CONCEPT SPLIT — NO BACKEND ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(COLOR_RED)
+                .add_modifier(Modifier::BOLD),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "No local AI CLI found (`agy` or `claude`). Install one or omit `--ai none`.",
+            Style::default().fg(COLOR_MUTED),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Use [2]Chapters for zero-AI deterministic subsystem clustering.",
+            Style::default().fg(COLOR_CYAN),
+        )));
+    } else {
+        lines.push(Line::from(vec![
+            Span::styled(
+                format!(" AI CONCEPT SPLIT ({}) — OFF ", state.ai_backend_name),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(COLOR_PURPLE)
+                    .add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(
+                "Split {} changed items across {} files into distinct concepts ordered for review.",
+                state.map.stats.total_items, state.map.stats.total_files
+            ),
+            Style::default().fg(Color::White),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "• Groups related types, impls, wiring & covering tests together",
+            Style::default().fg(COLOR_MUTED),
+        )));
+        lines.push(Line::from(Span::styled(
+            "• Orders concepts from foundations to orchestration",
+            Style::default().fg(COLOR_MUTED),
+        )));
+        lines.push(Line::from(Span::styled(
+            "• Cached automatically per diff fingerprint",
+            Style::default().fg(COLOR_MUTED),
+        )));
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
+            Span::styled("[Enter]", Style::default().fg(COLOR_GREEN).add_modifier(Modifier::BOLD)),
+            Span::raw(" / "),
+            Span::styled("[a]", Style::default().fg(COLOR_GREEN).add_modifier(Modifier::BOLD)),
+            Span::raw(" / "),
+            Span::styled("[C]", Style::default().fg(COLOR_GREEN).add_modifier(Modifier::BOLD)),
+            Span::raw("  Enable & cluster concepts"),
+        ]));
+    }
+
+    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
+    f.render_widget(p, area);
+}
+
+fn render_concept_overview_pane(
+    f: &mut Frame,
+    state: &AppState,
+    concept_idx: usize,
+    area: Rect,
+    border_color: Color,
+    border_type: BorderType,
+    focused: bool,
+) {
+    let Some(ai) = &state.ai else {
+        return;
+    };
+    let Some(concept) = ai.chapters.get(concept_idx) else {
+        return;
+    };
+    let total_concepts = ai.chapters.len();
+    let focus_dot = if focused { "● " } else { "" };
+
+    let outer = Block::default()
+        .title(format!(
+            " {focus_dot}Concept {}/{total_concepts}: {} ",
+            concept_idx + 1,
+            concept.title
+        ))
+        .borders(Borders::ALL)
+        .border_type(border_type)
+        .border_style(Style::default().fg(if focused { COLOR_PURPLE } else { border_color }));
+    let inner = outer.inner(area);
+    f.render_widget(outer, area);
+
+    let mut reviewed = 0usize;
+    let mut adds = 0usize;
+    let mut dels = 0usize;
+    let mut hazard_items = 0usize;
+    let mut test_items = 0usize;
+    let mut files = std::collections::BTreeSet::new();
+
+    for &id in &concept.item_ids {
+        if state.reviewed.contains(&id) {
+            reviewed += 1;
+        }
+        if let Some(it) = state.map.item(id) {
+            adds += it.additions;
+            dels += it.deletions;
+            if !it.hazards.is_empty() {
+                hazard_items += 1;
+            }
+            if it.category == ImpactCategory::Tests {
+                test_items += 1;
+            }
+            files.insert(it.file_path.as_str());
+        }
+    }
+
+    let mut meta_lines = vec![Line::from(vec![
+        Span::styled(
+            format!(" CONCEPT {}/{total_concepts} ", concept_idx + 1),
+            Style::default()
+                .fg(Color::Black)
+                .bg(COLOR_PURPLE)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            concept.intent.clone(),
+            Style::default().fg(Color::White),
+        ),
+    ])];
+
+    let mut stats_spans = vec![
+        Span::styled(
+            format!("Reviewed {reviewed}/{}", concept.item_ids.len()),
+            Style::default().fg(if reviewed == concept.item_ids.len() {
+                COLOR_GREEN
+            } else {
+                COLOR_CYAN
+            }),
+        ),
+        Span::styled("  ·  ", Style::default().fg(COLOR_BORDER_DIM)),
+        Span::styled(format!("+{adds}"), Style::default().fg(COLOR_GREEN)),
+        Span::raw("/"),
+        Span::styled(format!("-{dels}"), Style::default().fg(COLOR_RED)),
+        Span::styled(
+            format!("  ·  {} files  ·  {test_items} tests", files.len()),
+            Style::default().fg(COLOR_MUTED),
+        ),
+    ];
+    if hazard_items > 0 {
+        stats_spans.push(Span::styled(
+            format!("  ·  ▲ {hazard_items} hazards"),
+            Style::default().fg(COLOR_ORANGE).add_modifier(Modifier::BOLD),
+        ));
+    }
+    if !concept.depends_on.is_empty() {
+        let dep_labels: Vec<String> = concept
+            .depends_on
+            .iter()
+            .filter_map(|&d| ai.chapters.get(d).map(|c| format!("#{} {}", d + 1, truncate_str(&c.title, 26))))
+            .collect();
+        if !dep_labels.is_empty() {
+            stats_spans.push(Span::styled(
+                format!("  ·  Builds on: {}", dep_labels.join(", ")),
+                Style::default().fg(COLOR_YELLOW),
+            ));
+        }
+    }
+    meta_lines.push(Line::from(stats_spans));
+
+    meta_lines.push(Line::from(vec![
+        Span::styled("[j]", Style::default().fg(COLOR_GREEN).add_modifier(Modifier::BOLD)),
+        Span::styled(" start reading  ·  ", Style::default().fg(COLOR_MUTED)),
+        Span::styled("[f]", Style::default().fg(COLOR_PURPLE).add_modifier(Modifier::BOLD)),
+        Span::styled(" isolate only this concept  ·  ", Style::default().fg(COLOR_MUTED)),
+        Span::styled("[M]", Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD)),
+        Span::styled(" mark concept reviewed", Style::default().fg(COLOR_MUTED)),
+    ]));
+
+    let meta_h = (count_wrapped_lines(&meta_lines, inner.width as usize) as u16 + 1)
+        .min(inner.height.saturating_sub(4).max(3));
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(meta_h), Constraint::Min(3)])
+        .split(inner);
+
+    f.render_widget(
+        Paragraph::new(meta_lines)
+            .wrap(Wrap { trim: true })
+            .block(
+                Block::default()
+                    .borders(Borders::BOTTOM)
+                    .border_style(Style::default().fg(COLOR_BORDER_DIM)),
+            ),
+        chunks[0],
+    );
+
+    let mut body: Vec<Line> = Vec::new();
+
+    // 1. Risk flags & static hazards inside this concept
+    let mut flagged: Vec<(usize, String, Color)> = Vec::new();
+    for &id in &concept.item_ids {
+        if let Some(rf) = ai.risk_flags.get(&id) {
+            let col = match rf.severity {
+                RiskSeverity::High => COLOR_RED,
+                RiskSeverity::Medium => COLOR_YELLOW,
+                RiskSeverity::Low => COLOR_CYAN,
+            };
+            flagged.push((id, format!("AI: {}", rf.reason), col));
+        } else if let Some(it) = state.map.item(id) {
+            if let Some(h) = it.hazards.first() {
+                let loc = h.line.map(|l| format!(":L{l}")).unwrap_or_default();
+                flagged.push((
+                    id,
+                    format!("{} {}{loc}", h.kind.badge(), h.detail),
+                    COLOR_ORANGE,
+                ));
+            }
+        }
+    }
+    if !flagged.is_empty() {
+        body.push(Line::from(Span::styled(
+            "Hazards & AI Risk Flags in This Concept",
+            Style::default()
+                .fg(COLOR_ORANGE)
+                .add_modifier(Modifier::BOLD),
+        )));
+        for (id, note, col) in flagged.iter().take(8) {
+            if let Some(it) = state.map.item(*id) {
+                body.push(Line::from(vec![
+                    Span::styled("  ▲ ", Style::default().fg(*col).add_modifier(Modifier::BOLD)),
+                    Span::styled(
+                        format!("{:<38} ", truncate_str(&it.qualified_name, 38)),
+                        Style::default().fg(Color::White),
+                    ),
+                    Span::styled(note.clone(), Style::default().fg(*col)),
+                ]));
+            }
+        }
+        if flagged.len() > 8 {
+            body.push(Line::from(Span::styled(
+                format!("  … +{} more hazards (press [!] to filter)", flagged.len() - 8),
+                Style::default().fg(COLOR_MUTED),
+            )));
+        }
+        body.push(Line::from(""));
+    }
+
+    // 2. Ordered Code Walkthrough
+    let core_count = concept.item_ids.len().saturating_sub(concept.attached_count);
+    body.push(Line::from(Span::styled(
+        format!(
+            "Ordered Code Walkthrough ({core_count} AI-ordered core · {} attached helpers/tests)",
+            concept.attached_count
+        ),
+        Style::default()
+            .fg(COLOR_CYAN)
+            .add_modifier(Modifier::BOLD),
+    )));
+
+    for (step, &id) in concept.item_ids.iter().enumerate() {
+        let Some(it) = state.map.item(id) else { continue };
+        let rev = if state.reviewed.contains(&id) { "✓" } else { "·" };
+        let rev_col = if state.reviewed.contains(&id) {
+            COLOR_GREEN
+        } else {
+            COLOR_BORDER_DIM
+        };
+        let badge_col = match it.change_kind {
+            ChangeKind::Added => COLOR_GREEN,
+            ChangeKind::Deleted => COLOR_RED,
+            ChangeKind::SignatureChanged => COLOR_YELLOW,
+            ChangeKind::Modified => COLOR_ACCENT,
+            ChangeKind::Moved => COLOR_PURPLE,
+            ChangeKind::FormattingOnly | ChangeKind::CommentsOnly => COLOR_MUTED,
+        };
+        let label = match &it.container {
+            Some(c) if !c.is_empty() => format!("{c}::{}", it.name),
+            _ => it.name.clone(),
+        };
+        let tag = if it.category == ImpactCategory::Tests {
+            " [test]"
+        } else if it.category.is_noise() {
+            " [noise]"
+        } else {
+            ""
+        };
+        body.push(Line::from(vec![
+            Span::styled(format!(" {:>2}. ", step + 1), Style::default().fg(COLOR_MUTED)),
+            Span::styled(format!("{rev} "), Style::default().fg(rev_col)),
+            Span::styled(
+                format!("{:>3} ", it.change_kind.badge()),
+                Style::default().fg(badge_col).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!("{:<42} ", truncate_str(&format!("{label}{tag}"), 42)),
+                Style::default().fg(if state.reviewed.contains(&id) {
+                    COLOR_MUTED
+                } else {
+                    Color::White
+                }),
+            ),
+            Span::styled(
+                format!("+{}/-{}  ", it.additions, it.deletions),
+                Style::default().fg(COLOR_MUTED),
+            ),
+            Span::styled(it.file_path.clone(), Style::default().fg(COLOR_BORDER_DIM)),
+        ]));
+    }
+
+    let max_scroll = body.len().saturating_sub(chunks[1].height as usize);
+    let scroll = state.code_scroll.min(max_scroll);
+    f.render_widget(
+        Paragraph::new(body).scroll((scroll as u16, 0)),
+        chunks[1],
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1194,7 +1600,8 @@ fn render_help_modal(f: &mut Frame, scroll: &mut usize) {
         Line::from("  Ctrl+d / Ctrl+u     Half-page scroll Code pane"),
         Line::from("  Tab                 Switch focus (Map → Code → AI Drawer)"),
         Line::from("  Space / Enter       Fold/unfold group header or focus Code"),
-        Line::from("  1 / 2 / 3 / 4       Group by Impact / Chapters / Crate / Files"),
+        Line::from("  1 / 2 / 3 / 4 / 5   Impact / Chapters / Concepts / Crate / Files"),
+        Line::from("  a (in 3:Concepts)   Enable / pause AI Concept Split"),
         Line::from("  n / t / u / !       Toggle Noise / Tests / Unreviewed / Hazards-only"),
         Line::from("  /  (Esc clears)     Live search (names, paths, AND diff text)"),
         Line::from(""),
@@ -1208,7 +1615,7 @@ fn render_help_modal(f: &mut Frame, scroll: &mut usize) {
         Line::from("  e                   Toggle compact hunks vs. full symbol diff"),
         Line::from("  o                   Open focused file:line in $EDITOR"),
         Line::from("  g (1-9 / Enter)     Jump to Caller, Callee, Test, or Blast-Radius"),
-        Line::from("  f                   Subgraph focus mode (symbol + direct neighbors)"),
+        Line::from("  f                   Subgraph focus (on item) or Concept focus (on header)"),
         Line::from("  [ / Backspace / ]   Jump history back / forward"),
         Line::from("  r / R / M           Toggle reviewed / mark & advance / bulk-mark group"),
         Line::from(""),
@@ -1218,7 +1625,7 @@ fn render_help_modal(f: &mut Frame, scroll: &mut usize) {
                 .fg(COLOR_PURPLE)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from("  C                   Run AI intent chapters & code-grounded risk flags"),
+        Line::from("  C                   Run / re-run AI concept split & risk flags (cached)"),
         Line::from("  ?  (PgUp/Dn scroll) Toggle anchored AI Q&A drawer (read-only repo)"),
         Line::from("  H                   Send symbol anchor + note to live `hc` terminal"),
         Line::from("  q / Ctrl+c          Quit (reviewed state persists automatically)"),
@@ -1530,6 +1937,35 @@ mod tests {
         app.group_mode = GroupMode::Chapters;
         app.rebuild_rows();
         terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        // Exercise dedicated `3:Concepts` tab both OFF and ON with Concept Overview + Focus
+        app.group_mode = GroupMode::Concepts;
+        app.concepts_enabled = false;
+        app.rebuild_rows();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        app.ai = Some(crate::model::AiEnrichment {
+            backend: "test".into(),
+            chapters: vec![crate::model::AiChapter {
+                title: "Core API".into(),
+                intent: "Adds Foo::b and updates bar".into(),
+                depends_on: vec![],
+                item_ids: vec![0, 1],
+                attached_count: 0,
+            }],
+            risk_flags: std::collections::HashMap::new(),
+        });
+        app.concepts_enabled = true;
+        app.rebuild_rows();
+        app.selected_row = 0;
+        app.move_selection(0);
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        app.toggle_subgraph_focus(); // isolates Concept #1
+        assert_eq!(app.concept_focus, Some(0));
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+        app.toggle_subgraph_focus(); // exits Concept focus
+        assert_eq!(app.concept_focus, None);
 
         app.zoom_code = true;
         app.wrap_code = true;
