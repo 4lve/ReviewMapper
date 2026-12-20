@@ -353,17 +353,18 @@ fn render_map_pane(f: &mut Frame, state: &mut AppState, area: Rect) {
             } => {
                 let arrow = if *collapsed { "▶" } else { "▼" };
                 let count = item_ids.len();
+                let count_str = format!(" ({reviewed_count}/{count})");
+                let title_budget = max_width
+                    .saturating_sub(count_str.chars().count() + 5)
+                    .max(10);
                 let spans = vec![
                     Span::styled(
-                        format!("{arrow} {title}"),
+                        format!("{arrow} {}", truncate_str(title, title_budget)),
                         Style::default()
                             .fg(COLOR_CYAN)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(
-                        format!(" ({reviewed_count}/{count})"),
-                        Style::default().fg(COLOR_MUTED),
-                    ),
+                    Span::styled(count_str, Style::default().fg(COLOR_MUTED)),
                 ];
                 ListItem::new(Line::from(spans))
             }
@@ -1097,10 +1098,14 @@ fn render_concept_overview_pane(
         )));
         for (id, note, col) in flagged.iter().take(8) {
             if let Some(it) = state.map.item(*id) {
+                let short_sym = match &it.container {
+                    Some(c) if !c.is_empty() => format!("{c}::{}", it.name),
+                    _ => it.name.clone(),
+                };
                 body.push(Line::from(vec![
                     Span::styled("  ▲ ", Style::default().fg(*col).add_modifier(Modifier::BOLD)),
                     Span::styled(
-                        format!("{:<38} ", truncate_str(&it.qualified_name, 38)),
+                        format!("{:<40} ", truncate_str(&short_sym, 40)),
                         Style::default().fg(Color::White),
                     ),
                     Span::styled(note.clone(), Style::default().fg(*col)),

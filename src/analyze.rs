@@ -998,7 +998,11 @@ fn detect_hazards(
             continue;
         }
         let trimmed = dl.text.trim();
-        if trimmed.starts_with("//") {
+        if trimmed.starts_with("//")
+            || trimmed.starts_with("use ")
+            || trimmed.starts_with("pub use ")
+            || trimmed.starts_with("pub(") && trimmed.contains(" use ")
+        {
             continue;
         }
 

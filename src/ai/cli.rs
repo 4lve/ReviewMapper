@@ -48,6 +48,8 @@ impl AiBackend for AgyBackend {
                 "--sandbox",
                 "--mode",
                 "plan",
+                "--effort",
+                "low",
                 "--print-timeout",
                 "115s",
                 "--output-format",
