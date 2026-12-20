@@ -1,13 +1,16 @@
 pub mod highlight;
+pub mod markdown;
 pub mod state;
 pub mod ui;
 
 use std::env;
 use std::io;
 use std::panic;
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -19,12 +22,30 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::widgets::ListState;
 
-use crate::ai::{AiBackendKind, AsyncBridge, WorkerEvent, create_backend};
+use crate::ai::{
+    AiBackendKind, AsyncBridge, WorkerEvent, build_interactive_handoff_prompt, create_backend,
+};
 use crate::model::ReviewMap;
 use crate::state_store::save_cached_concepts;
 use crate::tui::state::{
     AppState, CodeViewTarget, FocusPane, GroupMode, LinkChoice, MapRow, ModalState, QaEntry,
 };
+
+enum ExternalAction {
+    OpenEditor {
+        path: PathBuf,
+        line: usize,
+    },
+    LaunchInteractiveAi {
+        backend: String,
+        repo_root: PathBuf,
+        prompt: String,
+        resume_session_id: Option<String>,
+        continue_last: bool,
+        new_claude_session_id: Option<String>,
+        symbol_label: String,
+    },
+}
 
 pub fn run_tui(map: ReviewMap, ai_kind: AiBackendKind) -> Result<()> {
     let backend = create_backend(ai_kind);
@@ -78,8 +99,32 @@ fn run_event_loop(
         if event::poll(Duration::from_millis(80))? {
             match event::read()? {
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
-                    if let Some(open_req) = handle_key(app, bridge, key) {
-                        open_in_editor(terminal, &open_req.0, open_req.1);
+                    if let Some(action) = handle_key(app, bridge, key) {
+                        match action {
+                            ExternalAction::OpenEditor { path, line } => {
+                                open_in_editor(terminal, &path, line);
+                            }
+                            ExternalAction::LaunchInteractiveAi {
+                                backend,
+                                repo_root,
+                                prompt,
+                                resume_session_id,
+                                continue_last,
+                                new_claude_session_id,
+                                symbol_label,
+                            } => {
+                                launch_interactive_ai(
+                                    terminal,
+                                    &backend,
+                                    &repo_root,
+                                    &prompt,
+                                    resume_session_id.as_deref(),
+                                    continue_last,
+                                    new_claude_session_id.as_deref(),
+                                    &symbol_label,
+                                );
+                            }
+                        }
                     }
                     app.dirty = true;
                 }
@@ -136,6 +181,99 @@ fn open_in_editor(
     let _ = terminal.clear();
 }
 
+#[allow(clippy::too_many_arguments)]
+fn launch_interactive_ai(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    backend: &str,
+    repo_root: &std::path::Path,
+    prompt: &str,
+    resume_session_id: Option<&str>,
+    continue_last: bool,
+    new_claude_session_id: Option<&str>,
+    symbol_label: &str,
+) {
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = terminal.show_cursor();
+
+    let mode_label = if resume_session_id.is_some() || continue_last {
+        "resuming"
+    } else {
+        "starting"
+    };
+    eprintln!(
+        "\n[review-mapper] {mode_label} interactive `{backend}` anchored to `{symbol_label}` (exit to return)…\n"
+    );
+
+    let mut cmd = Command::new(backend);
+    cmd.current_dir(repo_root);
+
+    match backend {
+        "agy" => {
+            if let Some(cid) = resume_session_id {
+                cmd.args(["--resume", cid]);
+            } else if continue_last {
+                cmd.arg("--continue");
+            }
+            cmd.args(["--prompt-interactive", prompt]);
+        }
+        "claude" => {
+            if let Some(sid) = resume_session_id {
+                cmd.args(["--resume", sid]);
+            } else if let Some(new_sid) = new_claude_session_id {
+                cmd.args(["--session-id", new_sid]);
+            }
+            cmd.arg(prompt);
+        }
+        _ => {
+            cmd.arg(prompt);
+        }
+    }
+
+    let _ = cmd.status();
+
+    let _ = enable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
+    let _ = terminal.clear();
+}
+
+fn generate_uuid_v4() -> String {
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = u64::from(std::process::id());
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+
+    let mut hi = (nanos as u64) ^ pid.rotate_left(17) ^ seq.wrapping_mul(0x9e3779b97f4a7c15);
+    let mut lo = ((nanos >> 64) as u64) ^ (nanos as u64).rotate_left(31) ^ pid.wrapping_mul(0xbf58476d1ce4e5b9);
+    // SplitMix64 mixing
+    hi = (hi ^ (hi >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    hi = (hi ^ (hi >> 27)).wrapping_mul(0x94d049bb133111eb);
+    lo = (lo ^ (lo >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+    lo = (lo ^ (lo >> 27)).wrapping_mul(0x94d049bb133111eb);
+
+    // Set RFC 4122 version 4 & variant bits
+    hi = (hi & 0xffff_ffff_ffff_0fff) | 0x0000_0000_0000_4000;
+    lo = (lo & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000;
+
+    let bytes: [u8; 16] = {
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&hi.to_be_bytes());
+        b[8..].copy_from_slice(&lo.to_be_bytes());
+        b
+    };
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0], bytes[1], bytes[2], bytes[3],
+        bytes[4], bytes[5],
+        bytes[6], bytes[7],
+        bytes[8], bytes[9],
+        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
+    )
+}
+
 fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) -> bool {
     let mut changed = false;
     while let Some(ev) = bridge.try_recv() {
@@ -174,7 +312,12 @@ fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) -> bool {
                 if let Some(entry) = app.qa_history.get_mut(qa_index) {
                     entry.pending = false;
                     match result {
-                        Ok(ans) => entry.answer = ans,
+                        Ok(resp) => {
+                            entry.answer = resp.text;
+                            if let Some(sid) = resp.session_id {
+                                app.ai_session_id = Some(sid);
+                            }
+                        }
                         Err(err) => entry.answer = format!("Error: {err}"),
                     }
                     app.qa_follow_tail = true;
@@ -210,12 +353,12 @@ fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) -> bool {
     changed
 }
 
-/// Returns `Some((abs_path, line))` when the user presses `o` to open in `$EDITOR`.
+/// Returns an external TUI action (`o` for `$EDITOR`, `A`/`F3` for interactive `agy`/`claude`).
 fn handle_key(
     app: &mut AppState,
     bridge: &AsyncBridge,
     key: KeyEvent,
-) -> Option<(std::path::PathBuf, usize)> {
+) -> Option<ExternalAction> {
     app.status_toast = None;
 
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
@@ -290,6 +433,10 @@ fn handle_key(
             }
             KeyCode::F(2) => {
                 app.toggle_zoom_ai_drawer();
+            }
+            KeyCode::F(3) => {
+                let draft = std::mem::take(&mut app.ai_input);
+                return prepare_interactive_ai_action(app, Some(&draft));
             }
             KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::ALT) => {
                 app.toggle_zoom_ai_drawer();
@@ -520,7 +667,10 @@ fn handle_key(
             return match &app.code_view {
                 Some(CodeViewTarget::Item(id)) => app.map.item(*id).map(|it| {
                     let line = it.new_line_range.or(it.old_line_range).map(|(s, _)| s).unwrap_or(1);
-                    (app.map.target.repo_root.join(&it.file_path), line)
+                    ExternalAction::OpenEditor {
+                        path: app.map.target.repo_root.join(&it.file_path),
+                        line,
+                    }
                 }),
                 Some(CodeViewTarget::ConceptOverview(ci)) => app
                     .ai
@@ -530,15 +680,24 @@ fn handle_key(
                     .and_then(|id| app.map.item(id))
                     .map(|it| {
                         let line = it.new_line_range.or(it.old_line_range).map(|(s, _)| s).unwrap_or(1);
-                        (app.map.target.repo_root.join(&it.file_path), line)
+                        ExternalAction::OpenEditor {
+                            path: app.map.target.repo_root.join(&it.file_path),
+                            line,
+                        }
                     }),
                 Some(CodeViewTarget::ExternalCaller {
                     file_path,
                     focus_line,
                     ..
-                }) => Some((app.map.target.repo_root.join(file_path), *focus_line)),
+                }) => Some(ExternalAction::OpenEditor {
+                    path: app.map.target.repo_root.join(file_path),
+                    line: *focus_line,
+                }),
                 None => None,
             };
+        }
+        KeyCode::Char('A') | KeyCode::F(3) => {
+            return prepare_interactive_ai_action(app, None);
         }
         KeyCode::Char('C') => {
             start_ai_concept_clustering(app, bridge);
@@ -774,4 +933,47 @@ fn toggle_or_start_concepts(app: &mut AppState, bridge: &AsyncBridge) {
         app.status_toast = Some("AI Concepts enabled (press [C] to re-cluster)".into());
     }
     app.rebuild_rows();
+}
+
+fn prepare_interactive_ai_action(
+    app: &mut AppState,
+    draft_question: Option<&str>,
+) -> Option<ExternalAction> {
+    if app.ai_backend_name == "none" {
+        app.status_toast = Some("No AI backend available (install `agy` or `claude`)".into());
+        return None;
+    }
+
+    let item_id = app.current_item_id();
+    let symbol_label = item_id
+        .and_then(|id| app.map.item(id))
+        .map(|i| i.qualified_name.clone())
+        .unwrap_or_else(|| app.map.target.title.clone());
+
+    let is_resume = app.ai_session_id.is_some()
+        || (app.ai_backend_name == "agy" && app.ai_interactive_started);
+    let prompt = build_interactive_handoff_prompt(&app.map, item_id, draft_question, is_resume);
+
+    let (resume_session_id, continue_last, new_claude_session_id) =
+        if let Some(sid) = app.ai_session_id.clone() {
+            (Some(sid), false, None)
+        } else if app.ai_backend_name == "claude" {
+            let new_sid = generate_uuid_v4();
+            app.ai_session_id = Some(new_sid.clone());
+            (None, false, Some(new_sid))
+        } else {
+            let cont = app.ai_interactive_started;
+            app.ai_interactive_started = true;
+            (None, cont, None)
+        };
+
+    Some(ExternalAction::LaunchInteractiveAi {
+        backend: app.ai_backend_name.clone(),
+        repo_root: app.map.target.repo_root.clone(),
+        prompt,
+        resume_session_id,
+        continue_last,
+        new_claude_session_id,
+        symbol_label,
+    })
 }

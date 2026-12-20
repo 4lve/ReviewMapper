@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::ai::{
-    AiBackend, CLUSTER_JSON_SCHEMA, build_anchored_qa_prompt, build_cluster_prompt,
+    AiBackend, CLUSTER_JSON_SCHEMA, QaResponse, build_anchored_qa_prompt, build_cluster_prompt,
     parse_enrichment_json,
 };
 use crate::model::{AiEnrichment, ItemId, ReviewMap};
@@ -68,7 +68,7 @@ impl AiBackend for AgyBackend {
         parse_enrichment_json("agy", &json_payload, map.items.len())
     }
 
-    fn ask_anchored(&self, map: &ReviewMap, item_id: ItemId, question: &str) -> Result<String> {
+    fn ask_anchored(&self, map: &ReviewMap, item_id: ItemId, question: &str) -> Result<QaResponse> {
         let prompt = clamp_argv_prompt(&build_anchored_qa_prompt(map, item_id, question), 64 * 1024);
         let stdout = run_cli(
             "agy",
@@ -88,7 +88,7 @@ impl AiBackend for AgyBackend {
             &map.target.repo_root,
             AI_QA_TIMEOUT,
         )?;
-        extract_text_response(&stdout)
+        extract_qa_response(&stdout)
     }
 }
 
@@ -134,15 +134,16 @@ impl AiBackend for ClaudeBackend {
         parse_enrichment_json("claude", &json_payload, map.items.len())
     }
 
-    fn ask_anchored(&self, map: &ReviewMap, item_id: ItemId, question: &str) -> Result<String> {
+    fn ask_anchored(&self, map: &ReviewMap, item_id: ItemId, question: &str) -> Result<QaResponse> {
         let prompt = build_anchored_qa_prompt(map, item_id, question);
+        // Omit `--no-session-persistence` on Q&A so the returned `session_id` can be promoted
+        // seamlessly into a full interactive `claude --resume <id>` session when pressing `A`!
         let stdout = run_cli(
             "claude",
             &[
                 "-p",
                 "--output-format",
                 "json",
-                "--no-session-persistence",
                 "--strict-mcp-config",
                 "--permission-mode",
                 "plan",
@@ -155,7 +156,7 @@ impl AiBackend for ClaudeBackend {
             &map.target.repo_root,
             AI_QA_TIMEOUT,
         )?;
-        extract_text_response(&stdout)
+        extract_qa_response(&stdout)
     }
 }
 
@@ -374,6 +375,37 @@ pub fn extract_structured_json(raw: &str) -> Result<String> {
     extract_balanced_json_object(raw.trim())
 }
 
+/// Extracts both the text answer AND optional `session_id` / `conversation_id` from
+/// `--output-format json` (handling Claude JSON array envelopes, Agy JSON objects, and plain text).
+pub fn extract_qa_response(raw: &str) -> Result<QaResponse> {
+    let text = extract_text_response(raw)?;
+    let session_id = parse_cli_json(raw).and_then(|val| extract_session_id(&val));
+    Ok(QaResponse { text, session_id })
+}
+
+fn extract_session_id(val: &Value) -> Option<String> {
+    if let Some(arr) = val.as_array() {
+        for item in arr.iter().rev() {
+            if let Some(sid) = extract_session_id_from_obj(item) {
+                return Some(sid);
+            }
+        }
+        return None;
+    }
+    extract_session_id_from_obj(val)
+}
+
+fn extract_session_id_from_obj(obj: &Value) -> Option<String> {
+    for key in ["conversation_id", "session_id"] {
+        if let Some(s) = obj.get(key).and_then(Value::as_str) {
+            if !s.trim().is_empty() {
+                return Some(s.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
 /// Extracts plain text answer from `--output-format json` (handling Claude JSON array envelopes,
 /// Agy `{"status":"SUCCESS","response":...}` envelopes, and plain text fallbacks).
 pub fn extract_text_response(raw: &str) -> Result<String> {
@@ -521,11 +553,10 @@ mod tests {
             "No lock ordering cycle; lock drops before notify."
         );
 
-        let agy_raw = r#"{"status":"SUCCESS","response":"Safe: Wait uses wait_once_if."}"#;
-        assert_eq!(
-            extract_text_response(agy_raw).unwrap(),
-            "Safe: Wait uses wait_once_if."
-        );
+        let agy_raw = r#"{"conversation_id":"conv-123","status":"SUCCESS","response":"Safe: Wait uses wait_once_if."}"#;
+        let qa = extract_qa_response(agy_raw).unwrap();
+        assert_eq!(qa.text, "Safe: Wait uses wait_once_if.");
+        assert_eq!(qa.session_id.as_deref(), Some("conv-123"));
     }
 
     #[test]

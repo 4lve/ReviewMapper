@@ -172,6 +172,10 @@ pub struct AppState {
     pub qa_history: Vec<QaEntry>,
     pub qa_scroll: usize,
     pub qa_follow_tail: bool,
+    /// Captured `agy` conversation_id / `claude` session_id for seamless interactive resume (`A`).
+    pub ai_session_id: Option<String>,
+    /// Tracks whether we've already launched an interactive `agy` session in this review.
+    pub ai_interactive_started: bool,
 
     pub modal: ModalState,
     pub status_toast: Option<String>,
@@ -245,6 +249,8 @@ impl AppState {
             qa_history: Vec::new(),
             qa_scroll: 0,
             qa_follow_tail: true,
+            ai_session_id: None,
+            ai_interactive_started: false,
             modal: ModalState::None,
             status_toast: None,
             should_quit: false,

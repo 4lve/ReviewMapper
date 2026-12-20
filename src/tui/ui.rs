@@ -8,6 +8,7 @@ use ratatui::widgets::{
 
 use crate::model::{ChangeKind, DiffLineKind, HazardKind, ImpactCategory, RiskSeverity, SymbolKind};
 use crate::tui::highlight::{highlight_diff_line, highlight_plain_code_line};
+use crate::tui::markdown::render_markdown;
 use crate::tui::state::{
     AppState, CodeViewTarget, FocusPane, GroupMode, LinkChoice, MapRow, ModalState,
 };
@@ -118,7 +119,7 @@ fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
         )
     } else {
         Span::styled(
-            format!(" AI({}): [C] cluster [?] ask ", state.ai_backend_name),
+            format!(" AI({}): [C] concepts [?] ask [A] chat ", state.ai_backend_name),
             Style::default().fg(COLOR_MUTED),
         )
     };
@@ -1337,12 +1338,7 @@ fn render_ai_drawer(f: &mut Frame, state: &mut AppState, area: Rect) {
                     Style::default().fg(COLOR_YELLOW),
                 )));
             } else {
-                for ans_line in entry.answer.lines() {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {ans_line}"),
-                        Style::default().fg(Color::Rgb(215, 222, 232)),
-                    )));
-                }
+                lines.extend(render_markdown(&entry.answer, "  "));
             }
             lines.push(Line::from(""));
         }
@@ -1368,11 +1364,11 @@ fn render_ai_drawer(f: &mut Frame, state: &mut AppState, area: Rect) {
     };
     let full_tag = if state.zoom_ai_drawer { " [FULL]" } else { "" };
     let hint = if state.ai_input_active {
-        "[↑/↓ PgUp/Dn Ctrl+u/d] scroll  [F2] fullscreen  [Esc] nav"
+        "[↑/↓ PgUp/Dn] scroll  [F2] full  [F3] interactive  [Esc] nav"
     } else if state.focus == FocusPane::AiDrawer {
-        "[j/k Ctrl+u/d G] scroll  [z] fullscreen  [i] ask  [Esc] back"
+        "[j/k Ctrl+u/d] scroll  [z] full  [A] interactive  [i] ask"
     } else {
-        "[Tab] focus  [Z] fullscreen  [?] close"
+        "[Tab] focus  [Z] full  [A] interactive  [?] close"
     };
 
     let block = Block::default()
@@ -1663,7 +1659,8 @@ fn render_help_modal(f: &mut Frame, scroll: &mut usize) {
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from("  C                   Run / re-run AI concept split & risk flags (cached)"),
-        Line::from("  ?                   Toggle anchored AI Q&A drawer (read-only repo)"),
+        Line::from("  ?                   Toggle quick Markdown AI Q&A drawer"),
+        Line::from("  A / F3              Drop into native interactive agy/claude (resumes!)"),
         Line::from("  Z / F2 (or z in AI) Fullscreen AI Context Drawer (Esc/z exits)"),
         Line::from("  ↑/↓ Ctrl+u/d PgUp/Dn Scroll AI drawer (works while typing too!)"),
         Line::from("  H                   Send symbol anchor + note to live `hc` terminal"),
