@@ -2,9 +2,11 @@ use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{
+    Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
+};
 
-use crate::model::{ChangeKind, DiffLineKind, HazardKind, ImpactCategory, RiskSeverity};
+use crate::model::{ChangeKind, DiffLineKind, HazardKind, ImpactCategory, RiskSeverity, SymbolKind};
 use crate::tui::highlight::{highlight_diff_line, highlight_plain_code_line};
 use crate::tui::state::{
     AppState, CodeViewTarget, FocusPane, GroupMode, LinkChoice, MapRow, ModalState,
@@ -61,7 +63,7 @@ pub fn render(f: &mut Frame, state: &mut AppState) {
     let area = f.area();
     match &mut state.modal {
         ModalState::None => {}
-        ModalState::Help => render_help_modal(f),
+        ModalState::Help { scroll } => render_help_modal(f, scroll),
         ModalState::Links {
             choices,
             selected,
@@ -181,15 +183,18 @@ fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
     let mut tab_spans: Vec<Span> = Vec::new();
     for mode in GroupMode::all() {
         let active = state.group_mode == mode;
-        let style = if active {
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_CYAN)
-                .add_modifier(Modifier::BOLD)
+        let (text, style) = if active {
+            (
+                format!("[{}]", mode.label()),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(COLOR_CYAN)
+                    .add_modifier(Modifier::BOLD),
+            )
         } else {
-            Style::default().fg(COLOR_MUTED)
+            (format!(" {} ", mode.label()), Style::default().fg(COLOR_MUTED))
         };
-        tab_spans.push(Span::styled(format!(" {} ", mode.label()), style));
+        tab_spans.push(Span::styled(text, style));
         tab_spans.push(Span::raw(" "));
     }
 
@@ -250,24 +255,39 @@ fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
 
 fn filter_chip(label: &str, active: bool, active_color: Color) -> Span<'static> {
     if active {
-        Span::styled(label.to_string(), Style::default().fg(active_color))
+        Span::styled(
+            format!("●{label}"),
+            Style::default().fg(active_color).add_modifier(Modifier::BOLD),
+        )
     } else {
-        Span::styled(label.to_string(), Style::default().fg(COLOR_BORDER_DIM))
+        Span::styled(format!("○{label}"), Style::default().fg(COLOR_BORDER_DIM))
     }
 }
 
 fn render_map_pane(f: &mut Frame, state: &mut AppState, area: Rect) {
-    let border_color = if state.focus == FocusPane::Map {
+    let focused = state.focus == FocusPane::Map;
+    let border_color = if focused {
         COLOR_ACCENT
     } else {
         COLOR_BORDER_DIM
+    };
+    let border_type = if focused {
+        BorderType::Double
+    } else {
+        BorderType::Plain
+    };
+    let title = if focused {
+        " ● Review Map "
+    } else {
+        " Review Map "
     };
 
     let chapter_banner = state.active_chapter_banner();
 
     let outer = Block::default()
-        .title(" Review Map ")
+        .title(title)
         .borders(Borders::ALL)
+        .border_type(border_type)
         .border_style(Style::default().fg(border_color));
     let inner = outer.inner(area);
     f.render_widget(outer, area);
@@ -405,7 +425,7 @@ fn render_map_pane(f: &mut Frame, state: &mut AppState, area: Rect) {
                     .map(|s| s.content.chars().count())
                     .unwrap_or(0);
                 let reserved =
-                    8 + hazard_cols + delta.chars().count() + suffix.chars().count();
+                    10 + hazard_cols + delta.chars().count() + suffix.chars().count();
                 let name_budget = max_width.saturating_sub(reserved).max(8);
                 let name_style = if is_rev {
                     Style::default().fg(COLOR_MUTED)
@@ -413,7 +433,7 @@ fn render_map_pane(f: &mut Frame, state: &mut AppState, area: Rect) {
                     Style::default().fg(Color::White)
                 };
 
-                let mut spans = vec![Span::raw("  "), mark, badge];
+                let mut spans = vec![Span::raw(" "), mark, badge];
                 if let Some(hs) = hazard_span {
                     spans.push(hs);
                 }
@@ -436,21 +456,29 @@ fn render_map_pane(f: &mut Frame, state: &mut AppState, area: Rect) {
         })
         .collect();
 
-    let list = List::new(list_items).highlight_style(
-        Style::default()
-            .bg(Color::Rgb(36, 48, 68))
-            .add_modifier(Modifier::BOLD),
-    );
+    let list = List::new(list_items)
+        .highlight_symbol("▸ ")
+        .highlight_style(
+            Style::default()
+                .bg(Color::Rgb(36, 48, 68))
+                .add_modifier(Modifier::BOLD),
+        );
 
     // Uses persisted `state.map_list_state` so scroll position is preserved across frames!
     f.render_stateful_widget(list, list_area, &mut state.map_list_state);
 }
 
 fn render_code_pane(f: &mut Frame, state: &AppState, area: Rect) {
-    let border_color = if state.focus == FocusPane::Code {
+    let focused = state.focus == FocusPane::Code;
+    let border_color = if focused {
         COLOR_ACCENT
     } else {
         COLOR_BORDER_DIM
+    };
+    let border_type = if focused {
+        BorderType::Double
+    } else {
+        BorderType::Plain
     };
 
     let Some(view) = &state.code_view else {
@@ -458,8 +486,9 @@ fn render_code_pane(f: &mut Frame, state: &AppState, area: Rect) {
             .style(Style::default().fg(COLOR_MUTED))
             .block(
                 Block::default()
-                    .title(" Code ")
+                    .title(if focused { " ● Code " } else { " Code " })
                     .borders(Borders::ALL)
+                    .border_type(border_type)
                     .border_style(Style::default().fg(border_color)),
             );
         f.render_widget(empty, area);
@@ -467,7 +496,9 @@ fn render_code_pane(f: &mut Frame, state: &AppState, area: Rect) {
     };
 
     match view {
-        CodeViewTarget::Item(id) => render_item_code_pane(f, state, *id, area, border_color),
+        CodeViewTarget::Item(id) => {
+            render_item_code_pane(f, state, *id, area, border_color, border_type, focused)
+        }
         CodeViewTarget::ExternalCaller {
             from_item,
             file_path,
@@ -481,6 +512,8 @@ fn render_code_pane(f: &mut Frame, state: &AppState, area: Rect) {
             *focus_line,
             lines,
             area,
+            border_type,
+            focused,
         ),
     }
 }
@@ -491,28 +524,48 @@ fn render_item_code_pane(
     id: usize,
     area: Rect,
     border_color: Color,
+    border_type: BorderType,
+    focused: bool,
 ) {
     let item = &state.map.items[id];
     let is_rust = item.file_path.ends_with(".rs");
 
+    let active_lines = if state.expand_full_symbol {
+        &item.full_diff_lines
+    } else {
+        &item.diff_lines
+    };
+    let total_lines = active_lines.len();
+    let approx_view_h = area.height.saturating_sub(7) as usize;
+    let scroll_tag = if total_lines > approx_view_h.max(1) {
+        let top = (state.code_scroll + 1).min(total_lines);
+        let bot = (state.code_scroll + approx_view_h.max(1)).min(total_lines);
+        format!(" [{top}-{bot}/{total_lines}]")
+    } else {
+        String::new()
+    };
+
     let mode_tag = format!(
-        "{}{}{}",
+        "{}{}{}{}",
         if state.expand_full_symbol { " [FULL]" } else { "" },
         if state.wrap_code { " [WRAP]" } else { "" },
         if state.code_h_scroll > 0 && !state.wrap_code {
             format!(" [→{}]", state.code_h_scroll)
         } else {
             String::new()
-        }
+        },
+        scroll_tag,
     );
+    let focus_dot = if focused { "● " } else { "" };
 
     let outer = Block::default()
         .title(format!(
-            " {} [{}]{mode_tag} ",
+            " {focus_dot}{} [{}]{mode_tag} ",
             item.qualified_name,
             item.kind.short_tag()
         ))
         .borders(Borders::ALL)
+        .border_type(border_type)
         .border_style(Style::default().fg(border_color));
     let inner = outer.inner(area);
     f.render_widget(outer, area);
@@ -590,15 +643,21 @@ fn render_item_code_pane(
     }
     meta_lines.push(Line::from(graph_spans));
 
-    // Pinned old -> new signature banner when signature changed!
+    // Pinned old -> new signature banner (smart field/variant delta for structs/enums,
+    // common-prefix-trimmed diff for functions/methods so we never show `foo… → foo…`)!
     if item.change_kind == ChangeKind::SignatureChanged {
-        if let (Some(old_s), Some(new_s)) = (&item.old_signature, &item.new_signature) {
+        if matches!(item.kind, SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Union) {
+            if let Some(delta_line) = summarize_type_member_delta(item) {
+                meta_lines.push(delta_line);
+            }
+        } else if let (Some(old_s), Some(new_s)) = (&item.old_signature, &item.new_signature) {
             if old_s != new_s {
+                let (old_view, new_view) = trim_common_sig_prefix(old_s, new_s, 50);
                 meta_lines.push(Line::from(vec![
                     Span::styled("Sig: ", Style::default().fg(COLOR_YELLOW).add_modifier(Modifier::BOLD)),
-                    Span::styled(truncate_str(old_s, 48), Style::default().fg(COLOR_RED)),
+                    Span::styled(old_view, Style::default().fg(COLOR_RED)),
                     Span::styled("  →  ", Style::default().fg(COLOR_MUTED)),
-                    Span::styled(truncate_str(new_s, 48), Style::default().fg(COLOR_GREEN)),
+                    Span::styled(new_view, Style::default().fg(COLOR_GREEN)),
                 ]));
             }
         }
@@ -661,12 +720,6 @@ fn render_item_code_pane(
             .border_style(Style::default().fg(COLOR_BORDER_DIM)),
     );
     f.render_widget(meta_widget, chunks[0]);
-
-    let active_lines = if state.expand_full_symbol {
-        &item.full_diff_lines
-    } else {
-        &item.diff_lines
-    };
 
     let h_scroll = if state.wrap_code { 0 } else { state.code_h_scroll };
     let viewport_h = chunks[1].height as usize;
@@ -736,6 +789,8 @@ fn render_external_caller_pane(
     focus_line: usize,
     lines: &[(usize, String)],
     area: Rect,
+    border_type: BorderType,
+    focused: bool,
 ) {
     let origin_name = state
         .map
@@ -743,12 +798,14 @@ fn render_external_caller_pane(
         .map(|i| i.name.as_str())
         .unwrap_or("symbol");
     let is_rust = file_path.ends_with(".rs");
+    let focus_dot = if focused { "● " } else { "" };
 
     let outer = Block::default()
         .title(format!(
-            " Unchanged Blast-Radius Caller: {file_path}:{focus_line} "
+            " {focus_dot}Unchanged Blast-Radius Caller: {file_path}:{focus_line} "
         ))
         .borders(Borders::ALL)
+        .border_type(border_type)
         .border_style(Style::default().fg(COLOR_YELLOW));
     let inner = outer.inner(area);
     f.render_widget(outer, area);
@@ -814,11 +871,18 @@ fn render_external_caller_pane(
 }
 
 fn render_ai_drawer(f: &mut Frame, state: &mut AppState, area: Rect) {
-    let border_color = if state.focus == FocusPane::AiDrawer || state.ai_input_active {
+    let focused = state.focus == FocusPane::AiDrawer || state.ai_input_active;
+    let border_color = if focused {
         COLOR_PURPLE
     } else {
         COLOR_BORDER_DIM
     };
+    let border_type = if focused {
+        BorderType::Double
+    } else {
+        BorderType::Plain
+    };
+    let focus_dot = if focused { "● " } else { "" };
 
     let focused_sym = state
         .current_item_id()
@@ -828,10 +892,11 @@ fn render_ai_drawer(f: &mut Frame, state: &mut AppState, area: Rect) {
 
     let block = Block::default()
         .title(format!(
-            " AI Context Drawer ({}) — anchored to `{focused_sym}`  [?] close ",
+            " {focus_dot}AI Context Drawer ({}) — anchored to `{focused_sym}`  [PgUp/Dn] scroll  [Esc/Esc or ?] close ",
             state.ai_backend_name
         ))
         .borders(Borders::ALL)
+        .border_type(border_type)
         .border_style(Style::default().fg(border_color));
     let inner = block.inner(area);
     f.render_widget(block, area);
@@ -844,7 +909,7 @@ fn render_ai_drawer(f: &mut Frame, state: &mut AppState, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
     if state.qa_history.is_empty() {
         lines.push(Line::from(Span::styled(
-            "Ask a concise question about the selected symbol (its diff + hazards + call graph are sent automatically).",
+            "Ask a concise question about the selected symbol (diff + hazards + callers + read-only repo access).",
             Style::default().fg(COLOR_MUTED),
         )));
     } else {
@@ -875,7 +940,8 @@ fn render_ai_drawer(f: &mut Frame, state: &mut AppState, area: Rect) {
         }
     }
 
-    let max_scroll = lines.len().saturating_sub(chunks[0].height as usize);
+    let total_visual_lines = count_wrapped_lines(&lines, chunks[0].width as usize);
+    let max_scroll = total_visual_lines.saturating_sub(chunks[0].height as usize);
     if state.qa_follow_tail {
         state.qa_scroll = max_scroll;
     } else {
@@ -917,7 +983,7 @@ fn render_footer(f: &mut Frame, state: &AppState, area: Rect) {
         Span::styled(format!(" {msg}"), Style::default().fg(COLOR_CYAN))
     } else {
         Span::styled(
-            " j/k:move  h/l:pan  z:zoom  w:wrap  e:expand  o:$EDITOR  r/R:review  M:bulk  g:graph  f:subgraph  !:hazards  C:AI  ?:ask  H:hc  F1:help  q:quit",
+            " j/k:move  c:fold  z:zoom  w:wrap  e:expand  o:$EDITOR  r/R:review  M:bulk  g:graph  f:subgraph  !:hazards  C:AI  ?:ask  H:hc  F1:help  q:quit",
             Style::default().fg(COLOR_MUTED),
         )
     };
@@ -935,70 +1001,87 @@ fn render_links_modal(
     f.render_widget(Clear, area);
 
     let block = Block::default()
-        .title(" Graph Jump — Callers, Callees, Tests & Blast Radius (Enter: jump, Esc: close) ")
+        .title(" Graph Jump — Callers, Callees, Tests & Blast Radius (1-9 / Enter: jump, Esc: close) ")
         .borders(Borders::ALL)
+        .border_type(BorderType::Double)
         .border_style(Style::default().fg(COLOR_CYAN));
 
     let items: Vec<ListItem> = choices
         .iter()
-        .map(|choice| match choice {
-            LinkChoice::ChangedCaller(id) => {
-                let it = &map.items[*id];
-                ListItem::new(Line::from(vec![
-                    Span::styled(" ← CALLER   ", Style::default().fg(COLOR_CYAN)),
-                    Span::styled(it.qualified_name.clone(), Style::default().fg(Color::White)),
+        .enumerate()
+        .map(|(idx, choice)| {
+            let num = if idx < 9 {
+                format!("{} ", idx + 1)
+            } else {
+                "  ".to_string()
+            };
+            let num_span = Span::styled(num, Style::default().fg(COLOR_MUTED));
+            match choice {
+                LinkChoice::ChangedCaller(id) => {
+                    let it = &map.items[*id];
+                    ListItem::new(Line::from(vec![
+                        num_span,
+                        Span::styled("← CALLER   ", Style::default().fg(COLOR_CYAN)),
+                        Span::styled(it.qualified_name.clone(), Style::default().fg(Color::White)),
+                        Span::styled(
+                            format!("  ({})", it.file_path),
+                            Style::default().fg(COLOR_MUTED),
+                        ),
+                    ]))
+                }
+                LinkChoice::ChangedCallee(id) => {
+                    let it = &map.items[*id];
+                    ListItem::new(Line::from(vec![
+                        num_span,
+                        Span::styled("→ CALLEE   ", Style::default().fg(COLOR_ACCENT)),
+                        Span::styled(it.qualified_name.clone(), Style::default().fg(Color::White)),
+                        Span::styled(
+                            format!("  ({})", it.file_path),
+                            Style::default().fg(COLOR_MUTED),
+                        ),
+                    ]))
+                }
+                LinkChoice::CoveringTest(id) => {
+                    let it = &map.items[*id];
+                    ListItem::new(Line::from(vec![
+                        num_span,
+                        Span::styled("✓ TEST     ", Style::default().fg(COLOR_GREEN)),
+                        Span::styled(it.qualified_name.clone(), Style::default().fg(Color::White)),
+                        Span::styled(
+                            format!("  ({})", it.file_path),
+                            Style::default().fg(COLOR_MUTED),
+                        ),
+                    ]))
+                }
+                LinkChoice::ExternalCaller(ext) => ListItem::new(Line::from(vec![
+                    num_span,
                     Span::styled(
-                        format!("  ({})", it.file_path),
+                        "⚠ EXTERNAL ",
+                        Style::default()
+                            .fg(COLOR_YELLOW)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(
+                        format!("{}:{}  ", ext.file_path, ext.line),
+                        Style::default().fg(Color::White),
+                    ),
+                    Span::styled(
+                        truncate_str(&ext.snippet, 55),
                         Style::default().fg(COLOR_MUTED),
                     ),
-                ]))
+                ])),
             }
-            LinkChoice::ChangedCallee(id) => {
-                let it = &map.items[*id];
-                ListItem::new(Line::from(vec![
-                    Span::styled(" → CALLEE   ", Style::default().fg(COLOR_ACCENT)),
-                    Span::styled(it.qualified_name.clone(), Style::default().fg(Color::White)),
-                    Span::styled(
-                        format!("  ({})", it.file_path),
-                        Style::default().fg(COLOR_MUTED),
-                    ),
-                ]))
-            }
-            LinkChoice::CoveringTest(id) => {
-                let it = &map.items[*id];
-                ListItem::new(Line::from(vec![
-                    Span::styled(" ✓ TEST     ", Style::default().fg(COLOR_GREEN)),
-                    Span::styled(it.qualified_name.clone(), Style::default().fg(Color::White)),
-                    Span::styled(
-                        format!("  ({})", it.file_path),
-                        Style::default().fg(COLOR_MUTED),
-                    ),
-                ]))
-            }
-            LinkChoice::ExternalCaller(ext) => ListItem::new(Line::from(vec![
-                Span::styled(
-                    " ⚠ EXTERNAL ",
-                    Style::default()
-                        .fg(COLOR_YELLOW)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(
-                    format!("{}:{}  ", ext.file_path, ext.line),
-                    Style::default().fg(Color::White),
-                ),
-                Span::styled(
-                    truncate_str(&ext.snippet, 55),
-                    Style::default().fg(COLOR_MUTED),
-                ),
-            ])),
         })
         .collect();
 
-    let list = List::new(items).block(block).highlight_style(
-        Style::default()
-            .bg(Color::Rgb(36, 48, 68))
-            .add_modifier(Modifier::BOLD),
-    );
+    let list = List::new(items)
+        .block(block)
+        .highlight_symbol("▸ ")
+        .highlight_style(
+            Style::default()
+                .bg(Color::Rgb(36, 48, 68))
+                .add_modifier(Modifier::BOLD),
+        );
     f.render_stateful_widget(list, area, list_state);
 }
 
@@ -1068,11 +1151,13 @@ fn render_herdr_modal(
                 ]))
             })
             .collect();
-        let list = List::new(items).highlight_style(
-            Style::default()
-                .bg(Color::Rgb(48, 36, 68))
-                .add_modifier(Modifier::BOLD),
-        );
+        let list = List::new(items)
+            .highlight_symbol("▸ ")
+            .highlight_style(
+                Style::default()
+                    .bg(Color::Rgb(48, 36, 68))
+                    .add_modifier(Modifier::BOLD),
+            );
         f.render_stateful_widget(list, chunks[0], list_state);
     }
 
@@ -1093,8 +1178,8 @@ fn render_herdr_modal(
     f.render_widget(note_widget, chunks[1]);
 }
 
-fn render_help_modal(f: &mut Frame) {
-    let area = centered_rect(68, 78, f.area());
+fn render_help_modal(f: &mut Frame, scroll: &mut usize) {
+    let area = centered_rect(72, 86, f.area());
     f.render_widget(Clear, area);
 
     let help_lines = vec![
@@ -1102,25 +1187,27 @@ fn render_help_modal(f: &mut Frame) {
             "Navigation & Views",
             Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  j / k or ↑ / ↓      Move selection (Map) or scroll (Code)"),
+        Line::from("  j / k or ↑ / ↓      Move selection (Map) or scroll (Code / AI)"),
+        Line::from("  Home / End / G      Jump to top / bottom of focused pane"),
         Line::from("  { / }               Jump to previous / next group header"),
+        Line::from("  c                   Collapse / expand all visible groups"),
         Line::from("  Ctrl+d / Ctrl+u     Half-page scroll Code pane"),
-        Line::from("  Tab                 Switch focus between Map and Code"),
+        Line::from("  Tab                 Switch focus (Map → Code → AI Drawer)"),
         Line::from("  Space / Enter       Fold/unfold group header or focus Code"),
         Line::from("  1 / 2 / 3 / 4       Group by Impact / Chapters / Crate / Files"),
         Line::from("  n / t / u / !       Toggle Noise / Tests / Unreviewed / Hazards-only"),
-        Line::from("  /  (Esc clears)     Live search filter"),
+        Line::from("  /  (Esc clears)     Live search (names, paths, AND diff text)"),
         Line::from(""),
         Line::from(Span::styled(
             "Code Reading & Graph Flow",
             Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  z                   Zoom Code pane to full width"),
+        Line::from("  z                   Zoom Code pane (restores focus on exit)"),
         Line::from("  w                   Toggle line wrap in Code pane"),
         Line::from("  h / l               Pan Code pane horizontally"),
         Line::from("  e                   Toggle compact hunks vs. full symbol diff"),
         Line::from("  o                   Open focused file:line in $EDITOR"),
-        Line::from("  g                   Jump to Caller, Callee, Covering Test, or Blast-Radius"),
+        Line::from("  g (1-9 / Enter)     Jump to Caller, Callee, Test, or Blast-Radius"),
         Line::from("  f                   Subgraph focus mode (symbol + direct neighbors)"),
         Line::from("  [ / Backspace / ]   Jump history back / forward"),
         Line::from("  r / R / M           Toggle reviewed / mark & advance / bulk-mark group"),
@@ -1132,20 +1219,193 @@ fn render_help_modal(f: &mut Frame) {
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from("  C                   Run AI intent chapters & code-grounded risk flags"),
-        Line::from("  ?                   Toggle anchored AI Q&A drawer"),
+        Line::from("  ?  (PgUp/Dn scroll) Toggle anchored AI Q&A drawer (read-only repo)"),
         Line::from("  H                   Send symbol anchor + note to live `hc` terminal"),
         Line::from("  q / Ctrl+c          Quit (reviewed state persists automatically)"),
     ];
 
+    let inner_h = area.height.saturating_sub(2) as usize;
+    let max_scroll = help_lines.len().saturating_sub(inner_h);
+    *scroll = (*scroll).min(max_scroll);
+
+    let title = if max_scroll > 0 {
+        format!(
+            " Keybindings (j/k scroll {}/{}, Esc or F1 to close) ",
+            *scroll + 1,
+            max_scroll + 1
+        )
+    } else {
+        " Keybindings (Esc or F1 to close) ".to_string()
+    };
+
     let widget = Paragraph::new(help_lines)
+        .scroll((*scroll as u16, 0))
         .block(
             Block::default()
-                .title(" Keybindings (Esc or F1 to close) ")
+                .title(title)
                 .borders(Borders::ALL)
+                .border_type(BorderType::Double)
                 .border_style(Style::default().fg(COLOR_ACCENT)),
         )
         .wrap(Wrap { trim: false });
     f.render_widget(widget, area);
+}
+
+/// Summarizes added/removed struct fields or enum variants from diff lines instead of showing
+/// identical truncated `pub struct Foo { ... → pub struct Foo { ...` banners.
+fn summarize_type_member_delta(item: &crate::model::ReviewItem) -> Option<Line<'static>> {
+    let mut added: Vec<String> = Vec::new();
+    let mut removed: Vec<String> = Vec::new();
+
+    for dl in &item.diff_lines {
+        let target = match dl.kind {
+            DiffLineKind::Added => &mut added,
+            DiffLineKind::Removed => &mut removed,
+            _ => continue,
+        };
+        let t = dl.text.trim();
+        if t.is_empty()
+            || t.starts_with("//")
+            || t.starts_with("#[")
+            || t.starts_with("pub struct ")
+            || t.starts_with("struct ")
+            || t.starts_with("pub enum ")
+            || t.starts_with("enum ")
+            || t.starts_with("pub union ")
+            || t.starts_with("union ")
+            || t == "{"
+            || t == "}"
+        {
+            continue;
+        }
+        // Strip leading `pub(...)` visibility if present
+        let rest = strip_leading_vis(t);
+        let ident = if item.kind == SymbolKind::Enum {
+            // Enum variant: `VariantName` before `(`, `{`, `=`, `,`
+            rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .next()
+                .unwrap_or("")
+        } else if let Some((lhs, _)) = rest.split_once(':') {
+            // Struct field: `field_name: Type`
+            lhs.trim()
+        } else {
+            ""
+        };
+        if !ident.is_empty()
+            && ident
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            && !target.iter().any(|s| s == ident)
+        {
+            target.push(ident.to_string());
+        }
+    }
+
+    // Filter out names that were merely edited (present in both added and removed) -> show as `~name`
+    let mut only_added = Vec::new();
+    let mut only_removed = Vec::new();
+    let mut modified = Vec::new();
+    for a in &added {
+        if removed.contains(a) {
+            modified.push(a.clone());
+        } else {
+            only_added.push(a.clone());
+        }
+    }
+    for r in &removed {
+        if !added.contains(r) {
+            only_removed.push(r.clone());
+        }
+    }
+
+    if only_added.is_empty() && only_removed.is_empty() && modified.is_empty() {
+        return None;
+    }
+
+    let label = if item.kind == SymbolKind::Enum {
+        "Variants: "
+    } else {
+        "Fields: "
+    };
+    let mut spans = vec![Span::styled(
+        label,
+        Style::default()
+            .fg(COLOR_YELLOW)
+            .add_modifier(Modifier::BOLD),
+    )];
+    let mut first = true;
+    for name in only_added.iter().take(6) {
+        if !first {
+            spans.push(Span::styled(", ", Style::default().fg(COLOR_MUTED)));
+        }
+        first = false;
+        spans.push(Span::styled(format!("+{name}"), Style::default().fg(COLOR_GREEN)));
+    }
+    for name in only_removed.iter().take(6) {
+        if !first {
+            spans.push(Span::styled(", ", Style::default().fg(COLOR_MUTED)));
+        }
+        first = false;
+        spans.push(Span::styled(format!("-{name}"), Style::default().fg(COLOR_RED)));
+    }
+    for name in modified.iter().take(4) {
+        if !first {
+            spans.push(Span::styled(", ", Style::default().fg(COLOR_MUTED)));
+        }
+        first = false;
+        spans.push(Span::styled(format!("~{name}"), Style::default().fg(COLOR_YELLOW)));
+    }
+    let extra = only_added
+        .len()
+        .saturating_sub(6)
+        + only_removed.len().saturating_sub(6)
+        + modified.len().saturating_sub(4);
+    if extra > 0 {
+        spans.push(Span::styled(
+            format!(" (+{extra} more)"),
+            Style::default().fg(COLOR_MUTED),
+        ));
+    }
+    Some(Line::from(spans))
+}
+
+fn strip_leading_vis(s: &str) -> &str {
+    let s = s.trim_start();
+    if let Some(rest) = s.strip_prefix("pub") {
+        let rest = rest.trim_start();
+        if rest.starts_with('(') {
+            if let Some(end) = rest.find(')') {
+                return rest[end + 1..].trim_start();
+            }
+        }
+        if s.len() > 3 && !s.as_bytes()[3].is_ascii_alphanumeric() && s.as_bytes()[3] != b'_' {
+            return rest;
+        }
+    }
+    s
+}
+
+/// Trims a long shared prefix from `old_s` and `new_s` so the changed portion is always shown.
+fn trim_common_sig_prefix(old_s: &str, new_s: &str, max_chars: usize) -> (String, String) {
+    let old_chars: Vec<char> = old_s.chars().collect();
+    let new_chars: Vec<char> = new_s.chars().collect();
+    let common = old_chars
+        .iter()
+        .zip(new_chars.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    if common > max_chars.saturating_sub(14) && old_chars.len().max(new_chars.len()) > max_chars {
+        let skip = common.saturating_sub(12);
+        let o_tail: String = old_chars[skip..].iter().collect();
+        let n_tail: String = new_chars[skip..].iter().collect();
+        (
+            format!("…{}", truncate_str(&o_tail, max_chars.saturating_sub(1))),
+            format!("…{}", truncate_str(&n_tail, max_chars.saturating_sub(1))),
+        )
+    } else {
+        (truncate_str(old_s, max_chars), truncate_str(new_s, max_chars))
+    }
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
@@ -1180,6 +1440,39 @@ fn truncate_str(s: &str, max_chars: usize) -> String {
         out.push('…');
         out
     }
+}
+
+/// Counts visual rows after word-wrapping `lines` to `width` columns.
+fn count_wrapped_lines(lines: &[Line<'_>], width: usize) -> usize {
+    let w = width.max(1);
+    let mut total = 0usize;
+    for line in lines {
+        let text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        if text.is_empty() {
+            total += 1;
+            continue;
+        }
+        let mut cur_w = 0usize;
+        let mut rows = 1usize;
+        for part in text.split_inclusive(' ') {
+            let pw = part.chars().count();
+            if cur_w > 0 && cur_w + pw > w {
+                rows += 1;
+                cur_w = pw % w;
+                if pw > w {
+                    rows += (pw - 1) / w;
+                }
+            } else {
+                cur_w += pw;
+                if cur_w > w {
+                    rows += (cur_w - 1) / w;
+                    cur_w %= w;
+                }
+            }
+        }
+        total += rows;
+    }
+    total
 }
 
 #[cfg(test)]
@@ -1250,7 +1543,7 @@ mod tests {
         app.open_links_modal();
         terminal.draw(|f| render(f, &mut app)).unwrap();
 
-        app.modal = ModalState::Help;
+        app.modal = ModalState::Help { scroll: 0 };
         terminal.draw(|f| render(f, &mut app)).unwrap();
 
         let mut ls = ListState::default();
@@ -1269,5 +1562,58 @@ mod tests {
             error: None,
         };
         terminal.draw(|f| render(f, &mut app)).unwrap();
+    }
+
+    #[test]
+    fn ai_drawer_follow_tail_shows_end_of_long_wrapped_answer() {
+        let map = analyze_diff(
+            DiffTarget {
+                repo_root: PathBuf::from("."),
+                spec: "HEAD".into(),
+                base_ref: None,
+                head_ref: None,
+                title: "test".into(),
+            },
+            &[],
+            &AnalyzeOptions {
+                scan_blast_radius: false,
+                max_blast_refs_per_item: 5,
+            },
+        );
+        let mut app = AppState::new(map, "claude".into());
+        app.ai_drawer_open = true;
+        app.qa_follow_tail = true;
+        let mut answer = String::new();
+        for i in 0..14 {
+            answer.push_str(&format!(
+                "- Bullet {i}: this is a long wrapped explanation line with plenty of words so ratatui wraps across multiple visual rows cleanly.\n"
+            ));
+        }
+        answer.push_str("- Final bullet: END_SENTINEL");
+        app.qa_history.push(crate::tui::state::QaEntry {
+            item_id: 0,
+            item_label: "World".into(),
+            question: "How does it work?".into(),
+            answer,
+            pending: false,
+        });
+
+        let backend = TestBackend::new(80, 36);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        let buf = terminal.backend().buffer();
+        let screen: String = (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            screen.contains("END_SENTINEL"),
+            "Expected END_SENTINEL to be visible in AI drawer tail, got:\n{screen}"
+        );
     }
 }

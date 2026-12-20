@@ -147,6 +147,10 @@ pub fn parse_hc_ls_json(raw: &str) -> Result<Vec<HerdrTerminal>> {
         return Ok(Vec::new());
     };
 
+    let self_id = std::env::var("HERDR_TERMINAL")
+        .or_else(|_| std::env::var("HC_TERMINAL"))
+        .ok();
+
     let mut terminals = Vec::new();
     for entry in arr {
         let base_id = pick_str(entry, &["address", "id", "addr", "handle"])
@@ -155,6 +159,9 @@ pub fn parse_hc_ls_json(raw: &str) -> Result<Vec<HerdrTerminal>> {
             Some(m) if !m.is_empty() && !base_id.contains('/') => format!("{m}/{base_id}"),
             _ => base_id,
         };
+        if self_id.as_deref() == Some(id.as_str()) {
+            continue;
+        }
         let name = pick_str(entry, &["name", "title", "label"]).unwrap_or_else(|| id.clone());
         let command = extract_command(entry);
         let status = extract_status(entry);
@@ -166,6 +173,16 @@ pub fn parse_hc_ls_json(raw: &str) -> Result<Vec<HerdrTerminal>> {
             status,
         });
     }
+
+    // Sort coding agents (`claude-code`, `antigravity`, `codex`, etc.) above plain shells
+    terminals.sort_by_key(|t| {
+        let low = t.command.to_ascii_lowercase();
+        let is_shell = matches!(
+            low.split_whitespace().next().unwrap_or(""),
+            "fish" | "bash" | "zsh" | "sh" | "nu" | "nushell" | ""
+        );
+        (is_shell, t.name.clone(), t.id.clone())
+    });
 
     Ok(terminals)
 }
@@ -185,21 +202,36 @@ fn extract_status(entry: &Value) -> String {
 }
 
 fn extract_command(entry: &Value) -> String {
-    if let Some(fg_name) = entry
+    let base = if let Some(agent) = entry.get("agent").and_then(Value::as_str) {
+        if !agent.is_empty() {
+            agent.to_string()
+        } else {
+            String::new()
+        }
+    } else if let Some(fg_name) = entry
         .get("foreground")
         .and_then(|fg| fg.get("name"))
         .and_then(Value::as_str)
     {
-        if !fg_name.is_empty() {
-            return fg_name.to_string();
+        fg_name.to_string()
+    } else if let Some(argv) = entry.get("argv").and_then(Value::as_array) {
+        argv.first()
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    } else {
+        pick_str(entry, &["command", "cmd", "program", "template"]).unwrap_or_default()
+    };
+
+    if let Some(where_str) = entry.get("where").and_then(Value::as_str) {
+        if !where_str.is_empty() {
+            if base.is_empty() {
+                return where_str.to_string();
+            }
+            return format!("{base}  ({where_str})");
         }
     }
-    if let Some(argv) = entry.get("argv").and_then(Value::as_array) {
-        if let Some(first) = argv.first().and_then(Value::as_str) {
-            return first.to_string();
-        }
-    }
-    pick_str(entry, &["command", "cmd", "program", "template"]).unwrap_or_default()
+    base
 }
 
 fn pick_str(v: &Value, keys: &[&str]) -> Option<String> {
@@ -219,13 +251,16 @@ mod tests {
 
     #[test]
     fn parses_real_herdr_core_json_schema() {
-        let raw = r#"[{"address":"t1b","name":"review-mapper-claude","argv":["claude","review"],"foreground":{"name":"claude"},"status":{"app":"claude-code","state":"idle"}}]"#;
+        let raw = r#"{"terminals":[{"address":"t7","agent":"fish","state":"live","where":"nnmm / 1"},{"address":"t1b","agent":"claude-code","name":"review-mapper-claude","state":"live","status":"done","where":"SteelMC / 2"}]}"#;
         let list = parse_hc_ls_json(raw).unwrap();
-        assert_eq!(list.len(), 1);
+        assert_eq!(list.len(), 2);
+        // Coding agents sort ahead of plain shells
         assert_eq!(list[0].id, "t1b");
         assert_eq!(list[0].name, "review-mapper-claude");
-        assert_eq!(list[0].command, "claude");
-        assert_eq!(list[0].status, "idle:claude-code");
+        assert_eq!(list[0].command, "claude-code  (SteelMC / 2)");
+        assert_eq!(list[0].status, "done");
+        assert_eq!(list[1].id, "t7");
+        assert_eq!(list[1].command, "fish  (nnmm / 1)");
     }
 
     #[test]

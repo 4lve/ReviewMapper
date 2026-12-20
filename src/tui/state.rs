@@ -4,7 +4,7 @@ use std::sync::Arc;
 use ratatui::widgets::ListState;
 
 use crate::git::read_file_at_target;
-use crate::model::{AiEnrichment, BlastRadiusRef, ImpactCategory, ItemId, ReviewMap};
+use crate::model::{AiEnrichment, BlastRadiusRef, DiffLineKind, ImpactCategory, ItemId, ReviewMap};
 use crate::state_store::{load_reviewed_items, save_reviewed_items};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -102,7 +102,9 @@ pub struct HerdrTerminal {
 #[derive(Debug, Clone)]
 pub enum ModalState {
     None,
-    Help,
+    Help {
+        scroll: usize,
+    },
     Links {
         choices: Vec<LinkChoice>,
         selected: usize,
@@ -138,6 +140,7 @@ pub struct AppState {
 
     /// Code pane viewing toggles
     pub zoom_code: bool,
+    pub pre_zoom_focus: FocusPane,
     pub wrap_code: bool,
     pub expand_full_symbol: bool,
     pub code_h_scroll: usize,
@@ -197,6 +200,7 @@ impl AppState {
             search_active: false,
             search_query: String::new(),
             zoom_code: false,
+            pre_zoom_focus: FocusPane::Map,
             wrap_code: false,
             expand_full_symbol: false,
             code_h_scroll: 0,
@@ -320,12 +324,16 @@ impl AppState {
                     }
                 }
                 if !query.is_empty() {
-                    let hay = format!(
-                        "{} {} {} {}",
-                        item.qualified_name, item.file_path, item.crate_name, item.name
-                    )
-                    .to_ascii_lowercase();
-                    if !hay.contains(&query) {
+                    let meta_hit = item.qualified_name.to_ascii_lowercase().contains(&query)
+                        || item.file_path.to_ascii_lowercase().contains(&query)
+                        || item.crate_name.to_ascii_lowercase().contains(&query)
+                        || item.name.to_ascii_lowercase().contains(&query);
+                    let body_hit = !meta_hit
+                        && item.diff_lines.iter().any(|dl| {
+                            matches!(dl.kind, DiffLineKind::Added | DiffLineKind::Removed)
+                                && dl.text.to_ascii_lowercase().contains(&query)
+                        });
+                    if !meta_hit && !body_hit {
                         return false;
                     }
                 }
@@ -451,6 +459,7 @@ impl AppState {
         if self.rows.is_empty() {
             self.selected_row = 0;
             self.map_list_state.select(None);
+            *self.map_list_state.offset_mut() = 0;
         } else if let Some(prev_id) = prev_selected_id {
             if let Some(pos) = self
                 .rows
@@ -458,12 +467,28 @@ impl AppState {
                 .position(|r| matches!(r, MapRow::Item { id } if *id == prev_id))
             {
                 self.selected_row = pos;
+                if self.map_list_state.offset() >= self.rows.len() {
+                    *self.map_list_state.offset_mut() = 0;
+                }
             } else {
-                self.selected_row = self.selected_row.min(self.rows.len() - 1);
+                // Previous item was filtered out: jump to the first visible Item so Code pane syncs immediately!
+                let first_item = self
+                    .rows
+                    .iter()
+                    .position(|r| matches!(r, MapRow::Item { .. }))
+                    .unwrap_or(0);
+                self.selected_row = first_item;
+                *self.map_list_state.offset_mut() = 0;
             }
             self.map_list_state.select(Some(self.selected_row));
         } else {
-            self.selected_row = self.selected_row.min(self.rows.len() - 1);
+            let first_item = self
+                .rows
+                .iter()
+                .position(|r| matches!(r, MapRow::Item { .. }))
+                .unwrap_or(0);
+            self.selected_row = first_item;
+            *self.map_list_state.offset_mut() = 0;
             self.map_list_state.select(Some(self.selected_row));
         }
 
@@ -576,6 +601,76 @@ impl AppState {
             }
             self.rebuild_rows();
         }
+    }
+
+    /// Toggles collapsing/expanding all visible groups (`c`) — great for getting a quick
+    /// file-level or chapter-level overview in `4:Files`, `3:Crate`, and `2:Chapters`.
+    pub fn toggle_collapse_all_groups(&mut self) {
+        let keys: Vec<(String, bool)> = self
+            .rows
+            .iter()
+            .filter_map(|r| match r {
+                MapRow::GroupHeader { key, collapsed, .. } => Some((key.clone(), *collapsed)),
+                _ => None,
+            })
+            .collect();
+        if keys.is_empty() {
+            return;
+        }
+        let any_expanded = keys.iter().any(|(_, collapsed)| !collapsed);
+        if any_expanded {
+            for (k, _) in keys {
+                self.collapsed_groups.insert(k);
+            }
+            self.status_toast = Some("Collapsed all groups (press [c] again to expand)".into());
+        } else {
+            for (k, _) in keys {
+                self.collapsed_groups.remove(&k);
+            }
+            self.status_toast = Some("Expanded all groups".into());
+        }
+        self.rebuild_rows();
+    }
+
+    pub fn jump_to_top(&mut self) {
+        match self.focus {
+            FocusPane::Map => {
+                if !self.rows.is_empty() {
+                    self.selected_row = 0;
+                    *self.map_list_state.offset_mut() = 0;
+                    self.map_list_state.select(Some(0));
+                    self.sync_code_view_to_selection();
+                }
+            }
+            FocusPane::Code => {
+                self.code_scroll = 0;
+            }
+            FocusPane::AiDrawer => {
+                self.qa_follow_tail = false;
+                self.qa_scroll = 0;
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub fn jump_to_bottom(&mut self) {
+        match self.focus {
+            FocusPane::Map => {
+                if !self.rows.is_empty() {
+                    let last = self.rows.len() - 1;
+                    self.selected_row = last;
+                    self.map_list_state.select(Some(last));
+                    self.sync_code_view_to_selection();
+                }
+            }
+            FocusPane::Code => {
+                self.scroll_code(1_000_000);
+            }
+            FocusPane::AiDrawer => {
+                self.qa_follow_tail = true;
+            }
+        }
+        self.dirty = true;
     }
 
     /// Bulk-marks an entire group header as reviewed (or unreviewed if all are already reviewed).
@@ -694,6 +789,15 @@ impl AppState {
             }
             if !self.search_query.is_empty() {
                 self.search_query.clear();
+                need_rebuild = true;
+            }
+            if self.subgraph_focus.is_some()
+                && !self
+                    .rows
+                    .iter()
+                    .any(|r| matches!(r, MapRow::Item { id } if *id == target_id))
+            {
+                self.subgraph_focus = None;
                 need_rebuild = true;
             }
             // Expand all collapsed groups if target isn't currently visible

@@ -706,7 +706,7 @@ fn classify_category(
             ImpactCategory::MechanicalRipple
         };
     }
-    if kind == SymbolKind::Imports {
+    if kind == SymbolKind::Imports || kind == SymbolKind::Impl {
         return ImpactCategory::MechanicalRipple;
     }
     if matches!(
@@ -1469,6 +1469,8 @@ fn scan_unchanged_blast_radius(
 
 /// Builds deterministic chapters from connected components of non-noise changed items
 /// (ordered topologically inside each component: types -> callees -> callers).
+/// Uses hub-node damping + module-level splitting for oversized components so large multi-subsystem
+/// branches never collapse into a single 500-item mega-chapter.
 fn build_deterministic_chapters(
     items: &[ReviewItem],
     edges: &[GraphEdge],
@@ -1483,19 +1485,19 @@ fn build_deterministic_chapters(
         return Vec::new();
     }
 
-    // Undirected adjacency for connected components (semantic edges + shared container)
-    let mut adj: HashMap<ItemId, Vec<ItemId>> = HashMap::new();
+    // Full undirected adjacency (semantic edges + shared container)
+    let mut full_adj: HashMap<ItemId, Vec<ItemId>> = HashMap::new();
     for &id in &active {
-        adj.entry(id).or_default();
+        full_adj.entry(id).or_default();
     }
     for e in edges {
         if active.contains(&e.from) && active.contains(&e.to) {
-            adj.entry(e.from).or_default().push(e.to);
-            adj.entry(e.to).or_default().push(e.from);
+            full_adj.entry(e.from).or_default().push(e.to);
+            full_adj.entry(e.to).or_default().push(e.from);
         }
     }
 
-    // Also link methods sharing the same `(file_path, container)` into the same component
+    // Link methods sharing the same `(file_path, container)` into the same component
     let mut by_container: HashMap<(&str, &str), Vec<ItemId>> = HashMap::new();
     for &id in &active {
         if let Some(c) = items[id].container.as_deref() {
@@ -1507,18 +1509,29 @@ fn build_deterministic_chapters(
     }
     for group in by_container.values() {
         for win in group.windows(2) {
-            adj.entry(win[0]).or_default().push(win[1]);
-            adj.entry(win[1]).or_default().push(win[0]);
+            full_adj.entry(win[0]).or_default().push(win[1]);
+            full_adj.entry(win[1]).or_default().push(win[0]);
         }
     }
+
+    // Identify high-degree cross-cutting hubs (like `World`, `SaveDurability`, `write`) so they
+    // don't transitively glue unrelated subsystems into one giant hairball.
+    let hubs: HashSet<ItemId> = full_adj
+        .iter()
+        .filter_map(|(&id, nbrs)| {
+            let unique_nbrs: HashSet<ItemId> = nbrs.iter().copied().collect();
+            (unique_nbrs.len() >= 12).then_some(id)
+        })
+        .collect();
 
     let mut visited: HashSet<ItemId> = HashSet::new();
     let mut components: Vec<Vec<ItemId>> = Vec::new();
     let mut sorted_active: Vec<ItemId> = active.iter().copied().collect();
     sorted_active.sort_unstable();
 
-    for start in sorted_active {
-        if !visited.insert(start) {
+    // Pass 1: Connected components among non-hub items
+    for &start in &sorted_active {
+        if hubs.contains(&start) || !visited.insert(start) {
             continue;
         }
         let mut comp = Vec::new();
@@ -1526,9 +1539,9 @@ fn build_deterministic_chapters(
         queue.push_back(start);
         while let Some(cur) = queue.pop_front() {
             comp.push(cur);
-            if let Some(nbrs) = adj.get(&cur) {
+            if let Some(nbrs) = full_adj.get(&cur) {
                 for &n in nbrs {
-                    if visited.insert(n) {
+                    if !hubs.contains(&n) && visited.insert(n) {
                         queue.push_back(n);
                     }
                 }
@@ -1537,21 +1550,68 @@ fn build_deterministic_chapters(
         components.push(comp);
     }
 
-    // Sort components largest / highest-impact first; fold tiny 1-2 item singletons by crate/module
+    // Pass 2: Attach each hub to the component where it shares the most edges (preferring same module)
+    let mut item_to_comp: HashMap<ItemId, usize> = HashMap::new();
+    for (ci, comp) in components.iter().enumerate() {
+        for &id in comp {
+            item_to_comp.insert(id, ci);
+        }
+    }
+    for &hub_id in &sorted_active {
+        if !hubs.contains(&hub_id) {
+            continue;
+        }
+        let hub_mod = top_module_key(&items[hub_id]);
+        let mut comp_scores: HashMap<usize, usize> = HashMap::new();
+        if let Some(nbrs) = full_adj.get(&hub_id) {
+            for &n in nbrs {
+                if let Some(&ci) = item_to_comp.get(&n) {
+                    let bonus = if top_module_key(&items[n]) == hub_mod { 3 } else { 1 };
+                    *comp_scores.entry(ci).or_default() += bonus;
+                }
+            }
+        }
+        if let Some((&best_ci, _)) = comp_scores.iter().max_by_key(|&(_, score)| score) {
+            components[best_ci].push(hub_id);
+            item_to_comp.insert(hub_id, best_ci);
+        } else {
+            let ci = components.len();
+            components.push(vec![hub_id]);
+            item_to_comp.insert(hub_id, ci);
+        }
+    }
+
+    // Pass 3: Split any oversized component (>40 items) cleanly by `(crate, subsystem_module)`
+    let mut refined_comps: Vec<Vec<ItemId>> = Vec::new();
+    for comp in components {
+        if comp.len() <= 40 {
+            refined_comps.push(comp);
+        } else {
+            let mut by_submod: BTreeMap<(String, String), Vec<ItemId>> = BTreeMap::new();
+            for id in comp {
+                let it = &items[id];
+                let submod = subsystem_module_key(&it.module_path);
+                by_submod
+                    .entry((it.crate_name.clone(), submod))
+                    .or_default()
+                    .push(id);
+            }
+            for (_, sub) in by_submod {
+                refined_comps.push(sub);
+            }
+        }
+    }
+
+    // Fold tiny 1-2 item singletons by `(crate, top_module)`
     let mut big_comps: Vec<Vec<ItemId>> = Vec::new();
     let mut singletons_by_mod: BTreeMap<(String, String), Vec<ItemId>> = BTreeMap::new();
 
-    for comp in components {
+    for comp in refined_comps {
         if comp.len() >= 3 {
             big_comps.push(comp);
         } else {
             let lead = &items[comp[0]];
-            let top_mod = lead
-                .module_path
-                .split("::")
-                .next()
-                .unwrap_or(&lead.module_path)
-                .to_string();
+            let top_mod = top_module_key(lead);
             singletons_by_mod
                 .entry((lead.crate_name.clone(), top_mod))
                 .or_default()
@@ -1563,20 +1623,15 @@ fn build_deterministic_chapters(
 
     for mut comp in big_comps {
         order_component_topologically(&mut comp, items);
-        let hub = comp
-            .iter()
-            .max_by_key(|&&id| importance_score(&items[id]))
-            .copied()
-            .unwrap_or(comp[0]);
-        let hub_item = &items[hub];
+        let title = choose_chapter_title(&comp, items);
         let total_score: usize = comp.iter().map(|&id| importance_score(&items[id])).sum();
-        let crates: BTreeSet<&str> = comp.iter().map(|&id| items[id].crate_name.as_str()).collect();
-        let title = format!("{} ({})", hub_item.name, hub_item.crate_name);
-        let subtitle = format!(
-            "{} items across {}",
-            comp.len(),
-            crates.into_iter().collect::<Vec<_>>().join(", ")
-        );
+        let files: BTreeSet<&str> = comp.iter().map(|&id| items[id].file_path.as_str()).collect();
+        let hazards: usize = comp.iter().filter(|&&id| !items[id].hazards.is_empty()).count();
+        let subtitle = if hazards > 0 {
+            format!("{} items across {} files · {} hazards", comp.len(), files.len(), hazards)
+        } else {
+            format!("{} items across {} files", comp.len(), files.len())
+        };
         chapters.push((
             total_score,
             DeterministicChapter {
@@ -1602,6 +1657,77 @@ fn build_deterministic_chapters(
 
     chapters.sort_by(|a, b| b.0.cmp(&a.0));
     chapters.into_iter().map(|(_, c)| c).collect()
+}
+
+fn top_module_key(item: &ReviewItem) -> String {
+    item.module_path
+        .split("::")
+        .next()
+        .unwrap_or(&item.module_path)
+        .to_string()
+}
+
+fn subsystem_module_key(module_path: &str) -> String {
+    let parts: Vec<&str> = module_path.split("::").filter(|s| !s.is_empty()).collect();
+    if parts.len() >= 2 {
+        format!("{}::{}", parts[0], parts[1])
+    } else {
+        parts.first().copied().unwrap_or("root").to_string()
+    }
+}
+
+fn choose_chapter_title(comp: &[ItemId], items: &[ReviewItem]) -> String {
+    // Dominant subsystem module in this component
+    let mut mod_counts: HashMap<String, usize> = HashMap::new();
+    for &id in comp {
+        let key = subsystem_module_key(&items[id].module_path);
+        *mod_counts.entry(key).or_default() += 1;
+    }
+    let dominant_mod = mod_counts
+        .into_iter()
+        .max_by_key(|&(_, cnt)| cnt)
+        .map(|(m, _)| m)
+        .unwrap_or_else(|| "misc".into());
+
+    // Prefer a prominent non-generic type/trait/container name over generic method verbs like `write`
+    let best_anchor = comp
+        .iter()
+        .filter(|&&id| {
+            let it = &items[id];
+            !is_generic_chapter_name(&it.name)
+        })
+        .max_by_key(|&&id| {
+            let it = &items[id];
+            let type_bonus = match it.kind {
+                SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Trait => 60,
+                _ => 0,
+            };
+            importance_score(it) + type_bonus
+        })
+        .copied();
+
+    match best_anchor {
+        Some(id) => {
+            let it = &items[id];
+            let anchor = it.container.as_deref().unwrap_or(&it.name);
+            let short_anchor = anchor.split('<').next().unwrap_or(anchor).trim();
+            if short_anchor.eq_ignore_ascii_case(&dominant_mod) || dominant_mod == "lib" || dominant_mod == "root" {
+                format!("{short_anchor} ({})", it.crate_name)
+            } else {
+                format!("{dominant_mod} · {short_anchor}")
+            }
+        }
+        None => format!("{}::{dominant_mod}", items[comp[0]].crate_name),
+    }
+}
+
+fn is_generic_chapter_name(name: &str) -> bool {
+    matches!(
+        name,
+        "new" | "default" | "write" | "read" | "load" | "save" | "flush" | "drop" | "fmt" | "from"
+            | "into" | "clone" | "run" | "tick" | "get" | "set" | "update" | "clear" | "reset"
+            | "imports"
+    )
 }
 
 /// Orders items within a chapter foundation-first: types/traits -> callees -> callers.

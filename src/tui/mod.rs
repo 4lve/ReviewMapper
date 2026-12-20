@@ -155,7 +155,9 @@ fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) -> bool {
             }
             WorkerEvent::ClusterDone(Err(err)) => {
                 app.ai_clustering = false;
-                app.status_toast = Some(format!("AI cluster failed: {err}"));
+                let msg = format!("AI cluster failed: {err}");
+                app.ai_status_msg = Some(msg.clone());
+                app.status_toast = Some(msg);
             }
             WorkerEvent::QaDone { qa_index, result } => {
                 if let Some(entry) = app.qa_history.get_mut(qa_index) {
@@ -211,10 +213,25 @@ fn handle_key(
     }
 
     // 1. Active modal handling
-    match &app.modal {
-        ModalState::Help => {
-            if matches!(key.code, KeyCode::Esc | KeyCode::F(1) | KeyCode::Char('q')) {
-                app.modal = ModalState::None;
+    match &mut app.modal {
+        ModalState::Help { scroll } => {
+            match key.code {
+                KeyCode::Esc | KeyCode::F(1) | KeyCode::Char('q') => {
+                    app.modal = ModalState::None;
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    *scroll = scroll.saturating_add(1);
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    *scroll = scroll.saturating_sub(1);
+                }
+                KeyCode::PageDown => {
+                    *scroll = scroll.saturating_add(8);
+                }
+                KeyCode::PageUp => {
+                    *scroll = scroll.saturating_sub(8);
+                }
+                _ => {}
             }
             return None;
         }
@@ -258,7 +275,15 @@ fn handle_key(
         match key.code {
             KeyCode::Esc => {
                 app.ai_input_active = false;
-                app.focus = FocusPane::Code;
+                app.focus = FocusPane::AiDrawer;
+            }
+            KeyCode::PageUp => {
+                app.qa_follow_tail = false;
+                app.qa_scroll = app.qa_scroll.saturating_sub(5);
+            }
+            KeyCode::PageDown => {
+                app.qa_follow_tail = false;
+                app.qa_scroll = app.qa_scroll.saturating_add(5);
             }
             KeyCode::Enter => {
                 let q = app.ai_input.trim().to_string();
@@ -297,9 +322,9 @@ fn handle_key(
     // 4. Global & pane shortcuts
     match key.code {
         KeyCode::Char('q') => app.should_quit = true,
-        KeyCode::F(1) => app.modal = ModalState::Help,
+        KeyCode::F(1) => app.modal = ModalState::Help { scroll: 0 },
         KeyCode::Esc => {
-            // Clear active search, subgraph focus, or zoom cleanly in normal mode
+            // Clear active search, subgraph focus, zoom, or AI drawer cleanly in normal mode
             if !app.search_query.is_empty() {
                 app.search_query.clear();
                 app.rebuild_rows();
@@ -310,6 +335,13 @@ fn handle_key(
                 app.status_toast = Some("Exited subgraph focus mode".into());
             } else if app.zoom_code {
                 app.zoom_code = false;
+                app.focus = app.pre_zoom_focus;
+            } else if app.ai_drawer_open {
+                app.ai_drawer_open = false;
+                app.ai_input_active = false;
+                if app.focus == FocusPane::AiDrawer {
+                    app.focus = FocusPane::Map;
+                }
             }
         }
         KeyCode::Tab => {
@@ -369,11 +401,20 @@ fn handle_key(
             app.rebuild_rows();
         }
         KeyCode::Char('z') => {
-            app.zoom_code = !app.zoom_code;
-            if app.zoom_code {
+            if !app.zoom_code {
+                app.pre_zoom_focus = app.focus;
+                app.zoom_code = true;
                 app.focus = FocusPane::Code;
+            } else {
+                app.zoom_code = false;
+                app.focus = app.pre_zoom_focus;
             }
         }
+        KeyCode::Char('c') => {
+            app.toggle_collapse_all_groups();
+        }
+        KeyCode::Home => app.jump_to_top(),
+        KeyCode::End | KeyCode::Char('G') => app.jump_to_bottom(),
         KeyCode::Char('w') => {
             app.wrap_code = !app.wrap_code;
             if app.wrap_code {
@@ -393,6 +434,10 @@ fn handle_key(
         KeyCode::Char('{') => app.jump_group_header(false),
         KeyCode::Char('}') => app.jump_group_header(true),
         KeyCode::Char('/') => {
+            if !app.search_query.is_empty() {
+                app.search_query.clear();
+                app.rebuild_rows();
+            }
             app.search_active = true;
         }
         KeyCode::Char('r') => app.toggle_reviewed(false),
@@ -521,6 +566,14 @@ fn handle_links_modal_key(app: &mut AppState, key: KeyEvent) {
             KeyCode::Char('k') | KeyCode::Up => {
                 *selected = selected.saturating_sub(1);
                 list_state.select(Some(*selected));
+            }
+            KeyCode::Char(d) if ('1'..='9').contains(&d) => {
+                let idx = (d as u8 - b'1') as usize;
+                if let Some(choice) = choices.get(idx).cloned() {
+                    *selected = idx;
+                    list_state.select(Some(idx));
+                    jump_action = Some(choice);
+                }
             }
             KeyCode::Enter => {
                 if let Some(choice) = choices.get(*selected).cloned() {
