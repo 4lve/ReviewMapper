@@ -45,46 +45,51 @@ impl LanguageAdapter for RustAdapter {
             key_counts: HashMap::new(),
         };
 
-        ctx.walk_item_list(tree.root_node(), None, None, file_is_test);
+        ctx.walk_item_list(tree.root_node(), None, None, None, file_is_test);
         ctx.symbols
     }
 
     fn infer_crate_and_module(&self, path: &str) -> (String, String) {
-        // Common Cargo workspace layouts:
+        // Handle Cargo workspace layouts cleanly:
         //   steel-core/src/world/region.rs -> ("steel-core", "world::region")
         //   crates/foo/src/lib.rs          -> ("foo", "lib")
+        //   crates/foo/benches/perf.rs     -> ("foo", "benches::perf")
+        //   crates/foo/examples/demo.rs    -> ("foo", "examples::demo")
         //   src/analyze.rs                 -> ("root", "analyze")
-        if let Some((before_src, after_src)) = path.split_once("/src/") {
-            let crate_name = before_src
-                .rsplit('/')
-                .next()
-                .unwrap_or(before_src)
-                .to_string();
-            let module = path_to_rust_module(after_src);
-            return (crate_name, module);
+        for marker in ["/src/", "/tests/", "/benches/", "/examples/"] {
+            if let Some((before, after)) = path.split_once(marker) {
+                let crate_name = before
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(before)
+                    .to_string();
+                let prefix = marker.trim_matches('/');
+                let module = if prefix == "src" {
+                    path_to_rust_module(after)
+                } else {
+                    format!("{prefix}::{}", path_to_rust_module(after))
+                };
+                return (crate_name, module);
+            }
         }
-        if let Some(after_src) = path.strip_prefix("src/") {
-            return ("root".to_string(), path_to_rust_module(after_src));
-        }
-        if let Some((before_tests, after_tests)) = path.split_once("/tests/") {
-            let crate_name = before_tests
-                .rsplit('/')
-                .next()
-                .unwrap_or(before_tests)
-                .to_string();
-            let module = format!("tests::{}", path_to_rust_module(after_tests));
-            return (crate_name, module);
-        }
-        if let Some(after_tests) = path.strip_prefix("tests/") {
-            return (
-                "root".to_string(),
-                format!("tests::{}", path_to_rust_module(after_tests)),
-            );
+        for prefix in ["src/", "tests/", "benches/", "examples/"] {
+            if let Some(after) = path.strip_prefix(prefix) {
+                let p = prefix.trim_end_matches('/');
+                let module = if p == "src" {
+                    path_to_rust_module(after)
+                } else {
+                    format!("{p}::{}", path_to_rust_module(after))
+                };
+                return ("root".to_string(), module);
+            }
         }
 
-        let first = path.split('/').next().unwrap_or("root");
-        if path.contains('/') {
-            (first.to_string(), path_to_rust_module(path))
+        let parts: Vec<&str> = path.split('/').collect();
+        if parts.len() >= 3 && (parts[0] == "crates" || parts[0] == "packages") {
+            return (parts[1].to_string(), path_to_rust_module(path));
+        }
+        if parts.len() >= 2 {
+            (parts[0].to_string(), path_to_rust_module(path))
         } else {
             ("root".to_string(), path_to_rust_module(path))
         }
@@ -122,19 +127,22 @@ impl<'a> ExtractCtx<'a> {
         &self.source[node.byte_range()]
     }
 
-    /// Walks siblings in a module / source file / impl body, grouping contiguous `use` statements
-    /// and attaching leading `attribute_item`s (like `#[derive]`, `#[test]`, `#[cfg(test)]`) to items.
+    /// Walks siblings in a module / source file / impl / trait body.
+    /// Attaches contiguous leading doc comments (`///`, `/** */`) and attributes (`#[...]`)
+    /// to their owning item, and groups contiguous private `use` statements while keeping
+    /// `pub use` re-exports as first-class public API items.
     fn walk_item_list(
         &mut self,
         parent: Node,
         mod_prefix: Option<&str>,
         impl_container: Option<&str>,
+        impl_target_type: Option<&str>,
         in_test: bool,
     ) {
         let mut cursor = parent.walk();
         let children: Vec<Node> = parent.children(&mut cursor).collect();
 
-        let mut pending_attrs: Vec<Node> = Vec::new();
+        let mut pending_leading: Vec<Node> = Vec::new();
         let mut use_run: Vec<Node> = Vec::new();
 
         let flush_uses = |this: &mut Self,
@@ -146,7 +154,7 @@ impl<'a> ExtractCtx<'a> {
             }
             let first = uses.first().unwrap();
             let last = uses.last().unwrap();
-            let start_byte = first.start_byte();
+            let start_byte = line_start_byte(this.source, first.start_byte());
             let end_byte = last.end_byte();
             let start_line = first.start_position().row + 1;
             let end_line = last.end_position().row + 1;
@@ -160,6 +168,11 @@ impl<'a> ExtractCtx<'a> {
                 Some(m) => format!("{m} imports"),
                 None => "imports".to_string(),
             };
+            let code_tokens = uses
+                .iter()
+                .map(|u| extract_code_tokens(*u, this.source, None))
+                .collect::<Vec<_>>()
+                .join(" ");
             this.symbols.push(ExtractedSymbol {
                 local_key,
                 name,
@@ -167,11 +180,14 @@ impl<'a> ExtractCtx<'a> {
                 kind: SymbolKind::Imports,
                 visibility: Visibility::Private,
                 line_range: start_line..end_line + 1,
+                extra_covered_lines: Vec::new(),
                 byte_range: start_byte..end_byte,
                 signature: "use ...".to_string(),
                 source: raw.to_string(),
+                code_tokens,
                 normalized_body: normalize_whitespace(raw),
                 references: Vec::new(),
+                impl_target_type: None,
                 is_test: in_test,
             });
             uses.clear();
@@ -180,85 +196,154 @@ impl<'a> ExtractCtx<'a> {
         for child in children {
             let kind = child.kind();
 
-            // Skip trivia tokens, punctuation, and comments when tracking attributes/uses
-            if kind == "line_comment"
-                || kind == "block_comment"
-                || kind == "{"
-                || kind == "}"
-                || kind == ";"
-            {
+            if kind == "{" || kind == "}" || kind == ";" {
                 continue;
             }
 
+            // Inner crate/module attributes `#![...]` are standalone, never attached to the next item
+            if kind == "inner_attribute_item" {
+                flush_uses(self, &mut use_run, mod_prefix, in_test);
+                pending_leading.clear();
+                continue;
+            }
+
+            // Collect doc comments (`///`, `/**`) and outer attributes (`#[...]`) for the next item
             if kind == "attribute_item" {
                 flush_uses(self, &mut use_run, mod_prefix, in_test);
-                pending_attrs.push(child);
+                pending_leading.push(child);
+                continue;
+            }
+            if kind == "line_comment" || kind == "block_comment" {
+                let text = self.node_text(child);
+                if is_outer_doc_comment(text) {
+                    flush_uses(self, &mut use_run, mod_prefix, in_test);
+                    // Only keep contiguous doc comments (no blank-line break before the item)
+                    if let Some(prev) = pending_leading.last() {
+                        if child.start_position().row > prev.end_position().row + 1 {
+                            pending_leading.clear();
+                        }
+                    }
+                    pending_leading.push(child);
+                } else {
+                    // Non-doc comment breaks pending doc attachment if separated
+                    if let Some(prev) = pending_leading.last() {
+                        if child.start_position().row > prev.end_position().row + 1 {
+                            pending_leading.clear();
+                        }
+                    }
+                }
                 continue;
             }
 
-            if kind == "use_declaration" && pending_attrs.is_empty() && impl_container.is_none() {
-                use_run.push(child);
-                continue;
+            // Drop stale pending doc comments if there's a blank line gap before this item
+            // (attributes `#[...]` stay attached even across blank lines)
+            if let Some(last_lead) = pending_leading.last() {
+                if last_lead.kind() != "attribute_item"
+                    && child.start_position().row > last_lead.end_position().row + 1
+                {
+                    pending_leading.clear();
+                }
+            }
+
+            if kind == "use_declaration" {
+                let vis = extract_visibility(child, self.source);
+                if vis == Visibility::Private
+                    && pending_leading.is_empty()
+                    && impl_container.is_none()
+                {
+                    use_run.push(child);
+                    continue;
+                }
             }
 
             flush_uses(self, &mut use_run, mod_prefix, in_test);
 
-            let attrs = std::mem::take(&mut pending_attrs);
-            let attr_has_test = attrs.iter().any(|a| is_test_attribute(self.node_text(*a)));
-            let item_is_test = in_test || attr_has_test;
+            let leading = std::mem::take(&mut pending_leading);
+            let attr_has_test_fn = leading
+                .iter()
+                .filter(|n| n.kind() == "attribute_item")
+                .any(|a| is_test_fn_attribute(self.node_text(*a)));
+            let attr_has_cfg_test = leading
+                .iter()
+                .filter(|n| n.kind() == "attribute_item")
+                .any(|a| is_cfg_test_attribute(self.node_text(*a)));
+            let item_is_test = in_test || attr_has_test_fn || attr_has_cfg_test;
 
             match kind {
                 "use_declaration" => {
-                    // Attributed `use` (e.g. `#[cfg(...)] use ...;`)
+                    let vis = extract_visibility(child, self.source);
+                    let sym_kind = if vis.is_public() {
+                        SymbolKind::ReExport
+                    } else {
+                        SymbolKind::Imports
+                    };
+                    let label = if vis.is_public() {
+                        let txt = normalize_whitespace(self.node_text(child));
+                        let short: String = txt.chars().take(48).collect();
+                        short
+                    } else {
+                        "imports".to_string()
+                    };
                     self.push_simple_item(
                         child,
-                        &attrs,
-                        SymbolKind::Imports,
-                        "imports".to_string(),
+                        &leading,
+                        sym_kind,
+                        label,
                         mod_prefix,
                         impl_container,
+                        impl_target_type,
                         item_is_test,
+                        Vec::new(),
                     );
                 }
                 "struct_item" => {
                     let name = field_name(child, self.source).unwrap_or_else(|| "<struct>".into());
                     self.push_simple_item(
                         child,
-                        &attrs,
+                        &leading,
                         SymbolKind::Struct,
                         name,
                         mod_prefix,
                         impl_container,
+                        impl_target_type,
                         item_is_test,
+                        Vec::new(),
                     );
                 }
                 "enum_item" => {
                     let name = field_name(child, self.source).unwrap_or_else(|| "<enum>".into());
                     self.push_simple_item(
                         child,
-                        &attrs,
+                        &leading,
                         SymbolKind::Enum,
                         name,
                         mod_prefix,
                         impl_container,
+                        impl_target_type,
                         item_is_test,
+                        Vec::new(),
                     );
                 }
-                "trait_item" => {
-                    let name = field_name(child, self.source).unwrap_or_else(|| "<trait>".into());
+                "union_item" => {
+                    let name = field_name(child, self.source).unwrap_or_else(|| "<union>".into());
                     self.push_simple_item(
                         child,
-                        &attrs,
-                        SymbolKind::Trait,
+                        &leading,
+                        SymbolKind::Union,
                         name,
                         mod_prefix,
                         impl_container,
+                        impl_target_type,
                         item_is_test,
+                        Vec::new(),
                     );
+                }
+                "trait_item" => {
+                    self.handle_trait_item(child, &leading, mod_prefix, item_is_test);
                 }
                 "function_item" => {
                     let name = field_name(child, self.source).unwrap_or_else(|| "<fn>".into());
-                    let sym_kind = if item_is_test && attr_has_test {
+                    let sym_kind = if attr_has_test_fn {
                         SymbolKind::Test
                     } else if impl_container.is_some() {
                         SymbolKind::Method
@@ -267,11 +352,25 @@ impl<'a> ExtractCtx<'a> {
                     };
                     self.push_function_item(
                         child,
-                        &attrs,
+                        &leading,
                         sym_kind,
                         name,
                         mod_prefix,
                         impl_container,
+                        impl_target_type,
+                        item_is_test,
+                    );
+                }
+                "function_signature_item" => {
+                    let name = field_name(child, self.source).unwrap_or_else(|| "<fn>".into());
+                    self.push_function_item(
+                        child,
+                        &leading,
+                        SymbolKind::Method,
+                        name,
+                        mod_prefix,
+                        impl_container,
+                        impl_target_type,
                         item_is_test,
                     );
                 }
@@ -279,48 +378,56 @@ impl<'a> ExtractCtx<'a> {
                     let name = field_name(child, self.source).unwrap_or_else(|| "<const>".into());
                     self.push_simple_item(
                         child,
-                        &attrs,
+                        &leading,
                         SymbolKind::Const,
                         name,
                         mod_prefix,
                         impl_container,
+                        impl_target_type,
                         item_is_test,
+                        Vec::new(),
                     );
                 }
                 "static_item" => {
                     let name = field_name(child, self.source).unwrap_or_else(|| "<static>".into());
                     self.push_simple_item(
                         child,
-                        &attrs,
+                        &leading,
                         SymbolKind::Static,
                         name,
                         mod_prefix,
                         impl_container,
+                        impl_target_type,
                         item_is_test,
+                        Vec::new(),
                     );
                 }
                 "type_item" => {
                     let name = field_name(child, self.source).unwrap_or_else(|| "<type>".into());
                     self.push_simple_item(
                         child,
-                        &attrs,
+                        &leading,
                         SymbolKind::TypeAlias,
                         name,
                         mod_prefix,
                         impl_container,
+                        impl_target_type,
                         item_is_test,
+                        Vec::new(),
                     );
                 }
                 "macro_definition" => {
                     let name = field_name(child, self.source).unwrap_or_else(|| "<macro>".into());
                     self.push_simple_item(
                         child,
-                        &attrs,
+                        &leading,
                         SymbolKind::Macro,
                         format!("{name}!"),
                         mod_prefix,
                         impl_container,
+                        impl_target_type,
                         item_is_test,
+                        Vec::new(),
                     );
                 }
                 "macro_invocation" => {
@@ -328,21 +435,57 @@ impl<'a> ExtractCtx<'a> {
                         .child_by_field_name("macro")
                         .map(|n| self.node_text(n).trim().to_string())
                         .unwrap_or_else(|| "macro".into());
+                    // Include first identifier token inside macro invocation in key so multiple
+                    // `define_packet!(Foo)` / `thread_local!(static BAR)` don't collide positionally!
+                    let arg_hint = first_macro_arg_ident(child, self.source);
+                    let display_name = match &arg_hint {
+                        Some(arg) => format!("{name}!({arg})"),
+                        None => format!("{name}!"),
+                    };
                     self.push_simple_item(
                         child,
-                        &attrs,
+                        &leading,
                         SymbolKind::Macro,
-                        format!("{name}!"),
+                        display_name,
                         mod_prefix,
                         impl_container,
+                        impl_target_type,
                         item_is_test,
+                        Vec::new(),
+                    );
+                }
+                "foreign_mod_item" => {
+                    self.push_simple_item(
+                        child,
+                        &leading,
+                        SymbolKind::Module,
+                        "extern".to_string(),
+                        mod_prefix,
+                        impl_container,
+                        impl_target_type,
+                        item_is_test,
+                        Vec::new(),
+                    );
+                }
+                "extern_crate_declaration" => {
+                    let name = field_name(child, self.source).unwrap_or_else(|| "crate".into());
+                    self.push_simple_item(
+                        child,
+                        &leading,
+                        SymbolKind::Imports,
+                        format!("extern crate {name}"),
+                        mod_prefix,
+                        impl_container,
+                        impl_target_type,
+                        item_is_test,
+                        Vec::new(),
                     );
                 }
                 "impl_item" => {
-                    self.handle_impl_item(child, &attrs, mod_prefix, item_is_test);
+                    self.handle_impl_item(child, &leading, mod_prefix, item_is_test);
                 }
                 "mod_item" => {
-                    self.handle_mod_item(child, &attrs, mod_prefix, item_is_test);
+                    self.handle_mod_item(child, &leading, mod_prefix, item_is_test);
                 }
                 _ => {}
             }
@@ -351,24 +494,110 @@ impl<'a> ExtractCtx<'a> {
         flush_uses(self, &mut use_run, mod_prefix, in_test);
     }
 
-    fn handle_impl_item(
+    fn handle_trait_item(
         &mut self,
         node: Node,
-        attrs: &[Node],
+        leading: &[Node],
         mod_prefix: Option<&str>,
         in_test: bool,
     ) {
-        let type_name = node
+        let name = field_name(node, self.source).unwrap_or_else(|| "<trait>".into());
+        let body = node.child_by_field_name("body");
+        let has_children = body.map(|b| b.named_child_count() > 0).unwrap_or(false);
+
+        if let Some(body_node) = body {
+            if has_children {
+                let start_byte = line_start_byte(
+                    self.source,
+                    leading
+                        .first()
+                        .map(|a| a.start_byte())
+                        .unwrap_or_else(|| node.start_byte()),
+                );
+                let header_end_byte = body_node.start_byte();
+                let header_start_line = leading
+                    .first()
+                    .map(|a| a.start_position().row + 1)
+                    .unwrap_or_else(|| node.start_position().row + 1);
+                let header_end_line = body_node.start_position().row + 1;
+                let closing_line = node.end_position().row + 1;
+
+                if header_end_byte > start_byte {
+                    let header_src = self.source[start_byte..header_end_byte].trim_end();
+                    let container = mod_prefix.map(str::to_string);
+                    let base_key = match &container {
+                        Some(m) => format!("{m}::trait::{name}"),
+                        None => format!("trait::{name}"),
+                    };
+                    let local_key = self.unique_key(base_key);
+                    let sig_tokens = extract_code_tokens(node, self.source, Some(body_node.id()));
+                    let refs = collect_references(node, self.source, Some(body_node.id()));
+
+                    self.symbols.push(ExtractedSymbol {
+                        local_key,
+                        name: name.clone(),
+                        container,
+                        kind: SymbolKind::Trait,
+                        visibility: extract_visibility(node, self.source),
+                        line_range: header_start_line..header_end_line + 1,
+                        extra_covered_lines: vec![closing_line],
+                        byte_range: start_byte..header_end_byte,
+                        signature: sig_tokens.clone(),
+                        source: header_src.to_string(),
+                        code_tokens: sig_tokens,
+                        normalized_body: normalize_whitespace(header_src),
+                        references: refs,
+                        impl_target_type: None,
+                        is_test: in_test,
+                    });
+                }
+
+                let trait_container = match mod_prefix {
+                    Some(m) => format!("{m}::{name}"),
+                    None => name.clone(),
+                };
+                self.walk_item_list(body_node, mod_prefix, Some(&trait_container), Some(&name), in_test);
+                return;
+            }
+        }
+
+        self.push_simple_item(
+            node,
+            leading,
+            SymbolKind::Trait,
+            name,
+            mod_prefix,
+            None,
+            None,
+            in_test,
+            Vec::new(),
+        );
+    }
+
+    fn handle_impl_item(
+        &mut self,
+        node: Node,
+        leading: &[Node],
+        mod_prefix: Option<&str>,
+        in_test: bool,
+    ) {
+        // Preserve normalized generics in keys so `impl From<u8> for X` and `impl From<u32> for X`
+        // get distinct stable keys and NEVER collide positionally!
+        let type_raw = node
+            .child_by_field_name("type")
+            .map(|n| normalize_type_key(self.node_text(n)))
+            .unwrap_or_else(|| "<impl>".into());
+        let type_simple = node
             .child_by_field_name("type")
             .map(|n| simplify_type_name(self.node_text(n)))
             .unwrap_or_else(|| "<impl>".into());
-        let trait_name = node
+        let trait_raw = node
             .child_by_field_name("trait")
-            .map(|n| simplify_type_name(self.node_text(n)));
+            .map(|n| normalize_type_key(self.node_text(n)));
 
-        let impl_label = match &trait_name {
-            Some(tr) => format!("{tr} for {type_name}"),
-            None => type_name.clone(),
+        let impl_label = match &trait_raw {
+            Some(tr) => format!("{tr} for {type_raw}"),
+            None => type_raw.clone(),
         };
 
         let container = match mod_prefix {
@@ -377,33 +606,35 @@ impl<'a> ExtractCtx<'a> {
         };
 
         let body = node.child_by_field_name("body");
-        let has_children = body
-            .map(|b| b.named_child_count() > 0)
-            .unwrap_or(false);
+        let has_children = body.map(|b| b.named_child_count() > 0).unwrap_or(false);
 
         if let Some(body_node) = body {
             if has_children {
-                // Emit impl header as its own lightweight item ONLY covering header lines (before `{`)
-                // so changes to `impl Foo` bounds/traits are captured without swallowing method diffs.
-                let start_byte = attrs
-                    .first()
-                    .map(|a| a.start_byte())
-                    .unwrap_or_else(|| node.start_byte());
+                let start_byte = line_start_byte(
+                    self.source,
+                    leading
+                        .first()
+                        .map(|a| a.start_byte())
+                        .unwrap_or_else(|| node.start_byte()),
+                );
                 let header_end_byte = body_node.start_byte();
-                let header_start_line = attrs
+                let header_start_line = leading
                     .first()
                     .map(|a| a.start_position().row + 1)
                     .unwrap_or_else(|| node.start_position().row + 1);
                 let header_end_line = body_node.start_position().row + 1;
+                let closing_line = node.end_position().row + 1;
+
                 if header_end_byte > start_byte {
                     let header_src = self.source[start_byte..header_end_byte].trim_end();
                     let local_key = self.unique_key(format!("impl::{container}"));
+                    let sig_tokens = extract_code_tokens(node, self.source, Some(body_node.id()));
                     let mut refs = collect_references(node, self.source, Some(body_node.id()));
-                    refs.push(type_name.clone());
-                    if let Some(tr) = &trait_name {
-                        refs.push(tr.clone());
+                    if !is_noisy_ident(&type_simple) {
+                        refs.push(type_simple.clone());
                     }
                     dedup_vec(&mut refs);
+
                     self.symbols.push(ExtractedSymbol {
                         local_key,
                         name: format!("impl {impl_label}"),
@@ -411,36 +642,47 @@ impl<'a> ExtractCtx<'a> {
                         kind: SymbolKind::Impl,
                         visibility: Visibility::Unknown,
                         line_range: header_start_line..header_end_line + 1,
+                        extra_covered_lines: vec![closing_line],
                         byte_range: start_byte..header_end_byte,
-                        signature: normalize_whitespace(header_src),
+                        signature: sig_tokens.clone(),
                         source: header_src.to_string(),
+                        code_tokens: sig_tokens,
                         normalized_body: normalize_whitespace(header_src),
                         references: refs,
+                        impl_target_type: Some(type_simple.clone()),
                         is_test: in_test,
                     });
                 }
 
-                self.walk_item_list(body_node, mod_prefix, Some(&container), in_test);
+                self.walk_item_list(
+                    body_node,
+                    mod_prefix,
+                    Some(&container),
+                    Some(&type_simple),
+                    in_test,
+                );
                 return;
             }
         }
 
-        // Empty marker impl (e.g. `impl Eq for Foo {}` or `unsafe impl Send for Foo {}`)
+        // Empty marker impl (e.g. `impl Eq for Foo {}`)
         self.push_simple_item(
             node,
-            attrs,
+            leading,
             SymbolKind::Impl,
             format!("impl {impl_label}"),
             mod_prefix,
             None,
+            Some(&type_simple),
             in_test,
+            Vec::new(),
         );
     }
 
     fn handle_mod_item(
         &mut self,
         node: Node,
-        attrs: &[Node],
+        leading: &[Node],
         mod_prefix: Option<&str>,
         in_test: bool,
     ) {
@@ -452,17 +694,58 @@ impl<'a> ExtractCtx<'a> {
         };
 
         if let Some(body) = node.child_by_field_name("body") {
-            self.walk_item_list(body, Some(&full_mod), None, mod_is_test);
+            // Emit lightweight mod header (covering header + closing `}`) so adding/deleting an inline
+            // `#[cfg(test)] mod tests { ... }` never leaks `mod tests {` / `}` into `(top-level)`!
+            let start_byte = line_start_byte(
+                self.source,
+                leading
+                    .first()
+                    .map(|a| a.start_byte())
+                    .unwrap_or_else(|| node.start_byte()),
+            );
+            let header_end_byte = body.start_byte();
+            let header_start_line = leading
+                .first()
+                .map(|a| a.start_position().row + 1)
+                .unwrap_or_else(|| node.start_position().row + 1);
+            let header_end_line = body.start_position().row + 1;
+            let closing_line = node.end_position().row + 1;
+
+            if header_end_byte > start_byte {
+                let header_src = self.source[start_byte..header_end_byte].trim_end();
+                let sig_tokens = extract_code_tokens(node, self.source, Some(body.id()));
+                let local_key = self.unique_key(format!("mod::{full_mod}"));
+                self.symbols.push(ExtractedSymbol {
+                    local_key,
+                    name: format!("mod {name}"),
+                    container: mod_prefix.map(str::to_string),
+                    kind: SymbolKind::Module,
+                    visibility: extract_visibility(node, self.source),
+                    line_range: header_start_line..header_end_line + 1,
+                    extra_covered_lines: vec![closing_line],
+                    byte_range: start_byte..header_end_byte,
+                    signature: sig_tokens.clone(),
+                    source: header_src.to_string(),
+                    code_tokens: sig_tokens,
+                    normalized_body: normalize_whitespace(header_src),
+                    references: Vec::new(),
+                    impl_target_type: None,
+                    is_test: mod_is_test,
+                });
+            }
+
+            self.walk_item_list(body, Some(&full_mod), None, None, mod_is_test);
         } else {
-            // External module declaration: `pub mod foo;`
             self.push_simple_item(
                 node,
-                attrs,
+                leading,
                 SymbolKind::Module,
                 format!("mod {name}"),
                 mod_prefix,
                 None,
+                None,
                 mod_is_test,
+                Vec::new(),
             );
         }
     }
@@ -471,36 +754,34 @@ impl<'a> ExtractCtx<'a> {
     fn push_function_item(
         &mut self,
         node: Node,
-        attrs: &[Node],
+        leading: &[Node],
         kind: SymbolKind,
         name: String,
         mod_prefix: Option<&str>,
         impl_container: Option<&str>,
+        impl_target_type: Option<&str>,
         is_test: bool,
     ) {
-        let start_byte = attrs
+        let raw_start = leading
             .first()
             .map(|a| a.start_byte())
             .unwrap_or_else(|| node.start_byte());
+        let start_byte = line_start_byte(self.source, raw_start);
         let end_byte = node.end_byte();
-        let start_line = attrs
+        let start_line = leading
             .first()
             .map(|a| a.start_position().row + 1)
             .unwrap_or_else(|| node.start_position().row + 1);
         let end_line = node.end_position().row + 1;
 
         let raw = &self.source[start_byte..end_byte];
-        let sig_end = node
-            .child_by_field_name("body")
-            .map(|b| b.start_byte())
-            .unwrap_or(end_byte);
-        let sig_raw = &self.source[node.start_byte()..sig_end];
-        let signature = normalize_whitespace(sig_raw);
+        let body_id = node.child_by_field_name("body").map(|b| b.id());
+        // Token-level signature (formatting-insensitive: rustfmt line-wraps produce identical tokens!)
+        let signature = extract_code_tokens(node, self.source, body_id);
+        let code_tokens = extract_code_tokens(node, self.source, None);
 
         let visibility = extract_visibility(node, self.source);
-        let container = impl_container
-            .or(mod_prefix)
-            .map(str::to_string);
+        let container = impl_container.or(mod_prefix).map(str::to_string);
         let base_key = match &container {
             Some(c) => format!("{c}::{name}"),
             None => name.clone(),
@@ -508,12 +789,6 @@ impl<'a> ExtractCtx<'a> {
         let local_key = self.unique_key(base_key);
 
         let mut references = collect_references(node, self.source, None);
-        // Link methods to their impl target type so methods and structs connect in the graph!
-        if let Some(c) = impl_container {
-            for target_ident in extract_impl_target_idents(c) {
-                references.push(target_ident);
-            }
-        }
         references.retain(|r| r != &name);
         dedup_vec(&mut references);
 
@@ -524,11 +799,14 @@ impl<'a> ExtractCtx<'a> {
             kind,
             visibility,
             line_range: start_line..end_line + 1,
+            extra_covered_lines: Vec::new(),
             byte_range: start_byte..end_byte,
             signature,
             source: raw.to_string(),
+            code_tokens,
             normalized_body: normalize_whitespace(raw),
             references,
+            impl_target_type: impl_target_type.map(str::to_string),
             is_test,
         });
     }
@@ -537,40 +815,48 @@ impl<'a> ExtractCtx<'a> {
     fn push_simple_item(
         &mut self,
         node: Node,
-        attrs: &[Node],
+        leading: &[Node],
         kind: SymbolKind,
         name: String,
         mod_prefix: Option<&str>,
         impl_container: Option<&str>,
+        impl_target_type: Option<&str>,
         is_test: bool,
+        extra_covered_lines: Vec<usize>,
     ) {
-        let start_byte = attrs
+        let raw_start = leading
             .first()
             .map(|a| a.start_byte())
             .unwrap_or_else(|| node.start_byte());
+        let start_byte = line_start_byte(self.source, raw_start);
         let end_byte = node.end_byte();
-        let start_line = attrs
+        let start_line = leading
             .first()
             .map(|a| a.start_position().row + 1)
             .unwrap_or_else(|| node.start_position().row + 1);
         let end_line = node.end_position().row + 1;
 
         let raw = &self.source[start_byte..end_byte];
-        let visibility = extract_visibility(node, self.source);
-        let container = impl_container
-            .or(mod_prefix)
-            .map(str::to_string);
+        let visibility = if kind == SymbolKind::Impl {
+            Visibility::Unknown
+        } else {
+            extract_visibility(node, self.source)
+        };
+        let container = impl_container.or(mod_prefix).map(str::to_string);
         let base_key = match &container {
             Some(c) => format!("{c}::{name}"),
             None => name.clone(),
         };
         let local_key = self.unique_key(base_key);
 
+        let code_tokens = extract_code_tokens(node, self.source, None);
         let signature = match kind {
-            SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Trait | SymbolKind::TypeAlias => {
-                // For type definitions, the whole normalized definition represents its API contract
-                normalize_whitespace(raw)
-            }
+            SymbolKind::Struct
+            | SymbolKind::Enum
+            | SymbolKind::Union
+            | SymbolKind::Trait
+            | SymbolKind::TypeAlias
+            | SymbolKind::ReExport => code_tokens.clone(),
             _ => {
                 let first_line = self.node_text(node).lines().next().unwrap_or("");
                 normalize_whitespace(first_line)
@@ -588,14 +874,77 @@ impl<'a> ExtractCtx<'a> {
             kind,
             visibility,
             line_range: start_line..end_line + 1,
+            extra_covered_lines,
             byte_range: start_byte..end_byte,
             signature,
             source: raw.to_string(),
+            code_tokens,
             normalized_body: normalize_whitespace(raw),
             references,
+            impl_target_type: impl_target_type.map(str::to_string),
             is_test,
         });
     }
+}
+
+/// Walks back to the beginning of the line containing `byte_idx` so indented items preserve indentation.
+fn line_start_byte(source: &str, byte_idx: usize) -> usize {
+    let clamped = byte_idx.min(source.len());
+    match source[..clamped].rfind('\n') {
+        Some(pos) => pos + 1,
+        None => 0,
+    }
+}
+
+/// Extracts AST leaf tokens excluding comments and trailing commas before closing delimiters,
+/// giving formatting-insensitive code & signature comparisons (`rustfmt` line-wraps compare equal!).
+fn extract_code_tokens(root: Node, source: &str, skip_node_id: Option<usize>) -> String {
+    let mut tokens: Vec<&str> = Vec::new();
+    let mut stack = vec![root];
+
+    while let Some(node) = stack.pop() {
+        if Some(node.id()) == skip_node_id {
+            continue;
+        }
+        let kind = node.kind();
+        if kind == "line_comment" || kind == "block_comment" {
+            continue;
+        }
+        if node.child_count() == 0 {
+            let txt = source[node.byte_range()].trim();
+            if !txt.is_empty() {
+                tokens.push(txt);
+            }
+            continue;
+        }
+        // Push children in reverse so pop order is left-to-right
+        let mut cursor = node.walk();
+        let children: Vec<Node> = node.children(&mut cursor).collect();
+        for ch in children.into_iter().rev() {
+            stack.push(ch);
+        }
+    }
+
+    // Normalize optional trailing commas before `)` / `]` / `}` / `>` so rustfmt wrap diffs match!
+    let mut normalized: Vec<&str> = Vec::with_capacity(tokens.len());
+    for i in 0..tokens.len() {
+        if tokens[i] == ","
+            && matches!(
+                tokens.get(i + 1).copied(),
+                Some(")") | Some("]") | Some("}") | Some(">")
+            )
+        {
+            continue;
+        }
+        normalized.push(tokens[i]);
+    }
+    normalized.join(" ")
+}
+
+fn is_outer_doc_comment(text: &str) -> bool {
+    let t = text.trim_start();
+    (t.starts_with("///") && !t.starts_with("////"))
+        || (t.starts_with("/**") && !t.starts_with("/***") && !t.starts_with("/**!"))
 }
 
 fn field_name(node: Node, source: &str) -> Option<String> {
@@ -617,18 +966,36 @@ fn extract_visibility(node: Node, source: &str) -> Visibility {
     Visibility::Private
 }
 
-fn is_test_attribute(attr: &str) -> bool {
+fn is_test_fn_attribute(attr: &str) -> bool {
     let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
-    compact.contains("cfg(test)")
-        || compact == "#[test]"
+    compact == "#[test]"
         || compact.contains("::test]")
         || compact.contains("::test(")
         || compact.contains("rstest")
         || compact.contains("proptest")
 }
 
-/// Strips generics and lifetimes from an impl target type for clean display & linking.
-/// e.g. `RegionStorage<'a, T>` -> `RegionStorage`
+fn is_cfg_test_attribute(attr: &str) -> bool {
+    let compact: String = attr.chars().filter(|c| !c.is_whitespace()).collect();
+    compact.contains("cfg(test)")
+        || compact.contains("cfg(any(test,")
+        || compact.contains(",test))")
+        || compact.contains(",test,")
+}
+
+/// Keeps normalized generics for stable impl keys (`From<u8>` vs `From<u32>`).
+fn normalize_type_key(raw: &str) -> String {
+    let compact = normalize_whitespace(raw);
+    compact
+        .replace(" < ", "<")
+        .replace(" <", "<")
+        .replace("< ", "<")
+        .replace(" >", ">")
+        .replace(" ,", ",")
+        .replace(" :: ", "::")
+}
+
+/// Strips generics and path prefix for linking to the base struct/enum/trait type name.
 fn simplify_type_name(raw: &str) -> String {
     let trimmed = raw.trim();
     let before_generics = trimmed.split('<').next().unwrap_or(trimmed).trim();
@@ -640,25 +1007,27 @@ fn simplify_type_name(raw: &str) -> String {
         .to_string()
 }
 
-fn extract_impl_target_idents(container: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let tail = container.rsplit("::").next().unwrap_or(container);
-    if let Some((tr, ty)) = tail.split_once(" for ") {
-        let tr = tr.trim();
-        let ty = ty.trim();
-        if !tr.is_empty() && !is_noisy_ident(tr) {
-            out.push(tr.to_string());
+fn first_macro_arg_ident(node: Node, source: &str) -> Option<String> {
+    let tt = node.child_by_field_name("token_tree")?;
+    let mut stack = vec![tt];
+    while let Some(cur) = stack.pop() {
+        if cur.kind() == "identifier" || cur.kind() == "type_identifier" {
+            let word = source[cur.byte_range()].trim();
+            if word.len() >= 2 && !is_noisy_ident(word) {
+                return Some(word.to_string());
+            }
         }
-        if !ty.is_empty() && !is_noisy_ident(ty) {
-            out.push(ty.to_string());
+        let mut cursor = cur.walk();
+        let children: Vec<Node> = cur.children(&mut cursor).collect();
+        for ch in children.into_iter().rev() {
+            stack.push(ch);
         }
-    } else if !tail.is_empty() && !is_noisy_ident(tail) {
-        out.push(tail.to_string());
     }
-    out
+    None
 }
 
-/// Collects meaningful referenced symbol names (calls, types, paths) from an AST subtree.
+/// Collects meaningful referenced symbol names (calls, types, associated-fn receiver types, paths)
+/// from an AST subtree.
 fn collect_references(root: Node, source: &str, skip_node_id: Option<usize>) -> Vec<String> {
     let mut refs = Vec::new();
     let mut stack = vec![root];
@@ -677,7 +1046,7 @@ fn collect_references(root: Node, source: &str, skip_node_id: Option<usize>) -> 
             }
             "call_expression" => {
                 if let Some(func) = node.child_by_field_name("function") {
-                    if let Some(name) = extract_callee_name(func, source) {
+                    for name in extract_callee_names(func, source) {
                         if is_meaningful_ident(&name) {
                             refs.push(name);
                         }
@@ -686,6 +1055,15 @@ fn collect_references(root: Node, source: &str, skip_node_id: Option<usize>) -> 
             }
             "scoped_identifier" => {
                 let text = &source[node.byte_range()];
+                // Record both the terminal name AND any CamelCase type prefix (e.g. `Foo::new()` -> `Foo`, `MyEnum::Var` -> `MyEnum`)
+                for seg in text.split("::") {
+                    let seg = seg.trim();
+                    if seg.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+                        && is_meaningful_ident(seg)
+                    {
+                        refs.push(seg.to_string());
+                    }
+                }
                 if let Some(last) = text.rsplit("::").next() {
                     if is_meaningful_ident(last) {
                         refs.push(last.to_string());
@@ -713,21 +1091,35 @@ fn collect_references(root: Node, source: &str, skip_node_id: Option<usize>) -> 
     refs
 }
 
-fn extract_callee_name(func_node: Node, source: &str) -> Option<String> {
+fn extract_callee_names(func_node: Node, source: &str) -> Vec<String> {
+    let mut out = Vec::new();
     match func_node.kind() {
-        "identifier" => Some(source[func_node.byte_range()].to_string()),
-        "field_expression" => func_node
-            .child_by_field_name("field")
-            .map(|f| source[f.byte_range()].to_string()),
+        "identifier" => out.push(source[func_node.byte_range()].to_string()),
+        "field_expression" => {
+            if let Some(f) = func_node.child_by_field_name("field") {
+                out.push(source[f.byte_range()].to_string());
+            }
+        }
         "scoped_identifier" => {
             let text = &source[func_node.byte_range()];
-            text.rsplit("::").next().map(str::to_string)
+            for seg in text.split("::") {
+                let seg = seg.trim();
+                if seg.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
+                    out.push(seg.to_string());
+                }
+            }
+            if let Some(last) = text.rsplit("::").next() {
+                out.push(last.to_string());
+            }
         }
-        "generic_function" => func_node
-            .child_by_field_name("function")
-            .and_then(|f| extract_callee_name(f, source)),
-        _ => None,
+        "generic_function" => {
+            if let Some(f) = func_node.child_by_field_name("function") {
+                out.extend(extract_callee_names(f, source));
+            }
+        }
+        _ => {}
     }
+    out
 }
 
 fn is_meaningful_ident(ident: &str) -> bool {
@@ -845,7 +1237,7 @@ pub fn is_noisy_ident(ident: &str) -> bool {
             | "IntoIterator"
             | "Serialize"
             | "Deserialize"
-            // Ultra-common method/field names that cause false graph edges or blast hits
+            // Ultra-common std trait/collection methods (keep domain methods like encode/decode/save/load/flush!)
             | "new"
             | "default"
             | "clone"
@@ -868,26 +1260,6 @@ pub fn is_noisy_ident(ident: &str) -> bool {
             | "is_empty"
             | "empty"
             | "exists"
-            | "from_bytes"
-            | "to_bytes"
-            | "encode"
-            | "decode"
-            | "open"
-            | "close"
-            | "flush"
-            | "save"
-            | "delete"
-            | "reset"
-            | "init"
-            | "run"
-            | "start"
-            | "stop"
-            | "update"
-            | "build"
-            | "parse"
-            | "create"
-            | "check"
-            | "size"
             | "push"
             | "pop"
             | "insert"
@@ -928,13 +1300,8 @@ pub fn is_noisy_ident(ident: &str) -> bool {
             | "to_vec"
             | "into_boxed_slice"
             | "lock"
-            | "read"
-            | "write"
-            | "load"
-            | "store"
             | "fetch_add"
             | "fetch_sub"
-            | "spawn"
             | "join"
             | "min"
             | "max"
@@ -989,18 +1356,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_rust_structs_impls_methods_and_tests() {
+    fn extracts_rust_structs_impls_methods_doc_comments_and_tests() {
         let src = r#"
 use std::io;
-use std::path::PathBuf;
+pub use crate::region::RegionEntry;
 
+/// Stores chunk data on disk.
 #[derive(Debug)]
 pub struct RegionStore {
-    pub path: PathBuf,
+    pub path: String,
 }
 
 impl RegionStore {
+    /// Saves a chunk synchronously.
     pub fn save_chunk(&mut self, id: u64) -> io::Result<()> {
+        let _ = RegionEntry::new();
         self.flush_buffer(id)
     }
 
@@ -1022,23 +1392,49 @@ mod tests {
 "#;
         let adapter = RustAdapter::new();
         let syms = adapter.extract_symbols("steel-core/src/world/region.rs", src);
-        let names: Vec<(&str, SymbolKind, bool)> = syms
-            .iter()
-            .map(|s| (s.name.as_str(), s.kind, s.is_test))
-            .collect();
 
-        assert!(names.iter().any(|(n, k, t)| *n == "imports" && *k == SymbolKind::Imports && !*t));
-        assert!(names.iter().any(|(n, k, t)| *n == "RegionStore" && *k == SymbolKind::Struct && !*t));
-        assert!(names.iter().any(|(n, k, t)| *n == "save_chunk" && *k == SymbolKind::Method && !*t));
-        assert!(names.iter().any(|(n, k, t)| *n == "flush_buffer" && *k == SymbolKind::Method && !*t));
-        assert!(names.iter().any(|(n, k, t)| *n == "saves_ok" && *k == SymbolKind::Test && *t));
-
-        let save = syms.iter().find(|s| s.name == "save_chunk").unwrap();
-        assert!(save.references.contains(&"flush_buffer".to_string()));
-        assert!(save.references.contains(&"RegionStore".to_string()));
-        assert_eq!(
-            save.signature,
-            "pub fn save_chunk(&mut self, id: u64) -> io::Result<()>"
+        // pub use is extracted as a public ReExport
+        assert!(
+            syms.iter()
+                .any(|s| s.kind == SymbolKind::ReExport && s.visibility == Visibility::Public)
         );
+        // Doc comment attached to save_chunk AND indentation preserved on line 1
+        let save = syms.iter().find(|s| s.name == "save_chunk").unwrap();
+        assert!(save.source.starts_with("    /// Saves a chunk synchronously."));
+        assert!(save.references.contains(&"flush_buffer".to_string()));
+        assert!(save.references.contains(&"RegionEntry".to_string()));
+        assert_eq!(save.impl_target_type.as_deref(), Some("RegionStore"));
+    }
+
+    #[test]
+    fn generic_impls_have_distinct_keys() {
+        let src = r#"
+struct X(u64);
+impl From<u8> for X {
+    fn from(v: u8) -> Self { X(v as u64) }
+}
+impl From<u32> for X {
+    fn from(v: u32) -> Self { X(v as u64) }
+}
+"#;
+        let adapter = RustAdapter::new();
+        let syms = adapter.extract_symbols("src/lib.rs", src);
+        let keys: Vec<&str> = syms
+            .iter()
+            .filter(|s| s.name == "from")
+            .map(|s| s.local_key.as_str())
+            .collect();
+        assert_eq!(keys, vec!["From<u8> for X::from", "From<u32> for X::from"]);
+    }
+
+    #[test]
+    fn rustfmt_signature_reflow_has_identical_signature_tokens() {
+        let a = "pub fn foo(alpha: u64, beta: u64) -> bool { alpha > beta }";
+        let b = "pub fn foo(\n    alpha: u64,\n    beta: u64,\n) -> bool {\n    alpha > beta\n}";
+        let adapter = RustAdapter::new();
+        let sa = &adapter.extract_symbols("src/lib.rs", a)[0];
+        let sb = &adapter.extract_symbols("src/lib.rs", b)[0];
+        assert_eq!(sa.signature, sb.signature);
+        assert_eq!(sa.code_tokens, sb.code_tokens);
     }
 }

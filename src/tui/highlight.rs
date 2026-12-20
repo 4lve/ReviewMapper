@@ -3,18 +3,29 @@ use ratatui::text::Span;
 
 use crate::model::{DiffLine, DiffLineKind};
 
-/// Lightweight, fast Rust syntax highlighter for single code/diff lines
-/// with word-level inline diff emphasis overlays.
-pub fn highlight_diff_line(line: &DiffLine, is_rust: bool) -> Vec<Span<'static>> {
+/// Safe, fast, UTF-8-aware Rust syntax highlighter for single code/diff lines
+/// with word-level inline diff emphasis overlays and optional horizontal scroll offset.
+pub fn highlight_diff_line(
+    line: &DiffLine,
+    is_rust: bool,
+    h_scroll_chars: usize,
+) -> Vec<Span<'static>> {
+    if line.kind == DiffLineKind::Separator {
+        return vec![Span::styled(
+            "────────────  ⋯  (unchanged lines elided — press [e] to expand full symbol)  ────────────",
+            Style::default().fg(Color::Rgb(112, 122, 140)),
+        )];
+    }
+
     let base_bg = match line.kind {
         DiffLineKind::Added => Some(Color::Rgb(20, 48, 28)),
         DiffLineKind::Removed => Some(Color::Rgb(58, 22, 26)),
-        DiffLineKind::Context => None,
+        DiffLineKind::Context | DiffLineKind::Separator => None,
     };
     let emph_bg = match line.kind {
         DiffLineKind::Added => Color::Rgb(38, 92, 52),
         DiffLineKind::Removed => Color::Rgb(115, 38, 44),
-        DiffLineKind::Context => Color::Rgb(60, 60, 80),
+        DiffLineKind::Context | DiffLineKind::Separator => Color::Rgb(60, 60, 80),
     };
 
     let tokens = if is_rust {
@@ -30,13 +41,15 @@ pub fn highlight_diff_line(line: &DiffLine, is_rust: bool) -> Vec<Span<'static>>
         )];
     }
 
-    // Split token spans against word-level emphasis boundaries
-    let mut boundaries: Vec<usize> = Vec::with_capacity(tokens.len() * 2 + line.emphasized_spans.len() * 2);
+    let mut boundaries: Vec<usize> =
+        Vec::with_capacity(tokens.len() * 2 + line.emphasized_spans.len() * 2);
     boundaries.push(0);
     boundaries.push(line.text.len());
     for (range, _) in &tokens {
-        boundaries.push(range.start);
-        boundaries.push(range.end);
+        if line.text.is_char_boundary(range.start) && line.text.is_char_boundary(range.end) {
+            boundaries.push(range.start);
+            boundaries.push(range.end);
+        }
     }
     for &(s, e) in &line.emphasized_spans {
         let s = s.min(line.text.len());
@@ -75,17 +88,21 @@ pub fn highlight_diff_line(line: &DiffLine, is_rust: bool) -> Vec<Span<'static>>
             bg_style(fg, base_bg)
         };
         if line.kind == DiffLineKind::Removed && !emphasized {
-            // Keep removed text readable with subtle warmth
             style = style.fg(dim_for_removed(fg));
         }
 
         spans.push(Span::styled(line.text[start..end].to_string(), style));
     }
 
-    spans
+    apply_horizontal_scroll(spans, h_scroll_chars)
 }
 
-pub fn highlight_plain_code_line(text: &str, is_rust: bool, is_focus: bool) -> Vec<Span<'static>> {
+pub fn highlight_plain_code_line(
+    text: &str,
+    is_rust: bool,
+    is_focus: bool,
+    h_scroll_chars: usize,
+) -> Vec<Span<'static>> {
     let bg = if is_focus {
         Some(Color::Rgb(65, 58, 25))
     } else {
@@ -96,8 +113,9 @@ pub fn highlight_plain_code_line(text: &str, is_rust: bool, is_focus: bool) -> V
     } else {
         vec![(0..text.len(), Color::Rgb(215, 220, 230))]
     };
-    tokens
+    let spans: Vec<Span<'static>> = tokens
         .into_iter()
+        .filter(|(r, _)| text.is_char_boundary(r.start) && text.is_char_boundary(r.end))
         .map(|(r, fg)| {
             let mut style = bg_style(fg, bg);
             if is_focus {
@@ -105,7 +123,31 @@ pub fn highlight_plain_code_line(text: &str, is_rust: bool, is_focus: bool) -> V
             }
             Span::styled(text[r].to_string(), style)
         })
-        .collect()
+        .collect();
+    apply_horizontal_scroll(spans, h_scroll_chars)
+}
+
+fn apply_horizontal_scroll(spans: Vec<Span<'static>>, skip_chars: usize) -> Vec<Span<'static>> {
+    if skip_chars == 0 {
+        return spans;
+    }
+    let mut remaining = skip_chars;
+    let mut out = Vec::with_capacity(spans.len());
+    for span in spans {
+        if remaining == 0 {
+            out.push(span);
+            continue;
+        }
+        let char_len = span.content.chars().count();
+        if remaining >= char_len {
+            remaining -= char_len;
+            continue;
+        }
+        let sliced: String = span.content.chars().skip(remaining).collect();
+        remaining = 0;
+        out.push(Span::styled(sliced, span.style));
+    }
+    out
 }
 
 fn bg_style(fg: Color, bg: Option<Color>) -> Style {
@@ -126,7 +168,8 @@ fn dim_for_removed(fg: Color) -> Color {
     }
 }
 
-/// Fast lexical Rust syntax colorizer (keywords, types, strings, comments, attributes, macros, numbers).
+/// Strictly UTF-8-safe lexical Rust syntax colorizer (handles Unicode in strings/chars,
+/// raw strings `r#"..."#`, escaped chars `'\''`, comments, attributes, macros, keywords, types).
 fn tokenize_rust_line(line: &str) -> Vec<(std::ops::Range<usize>, Color)> {
     const FG_DEFAULT: Color = Color::Rgb(216, 222, 233);
     const FG_KEYWORD: Color = Color::Rgb(198, 120, 221);
@@ -157,43 +200,87 @@ fn tokenize_rust_line(line: &str) -> Vec<(std::ops::Range<usize>, Color)> {
             out.push((i..len, FG_COMMENT));
             break;
         }
-        // String literal
+
+        // Raw string literal: r"..." or r#"..."# (and br#"..."#)
+        if (bytes[i] == b'r' || (bytes[i] == b'b' && i + 1 < len && bytes[i + 1] == b'r'))
+            && let Some(end) = scan_raw_string(line, i)
+        {
+            out.push((i..end, FG_STRING));
+            i = end;
+            continue;
+        }
+
+        // Regular string literal (advances strictly by UTF-8 char widths!)
         if bytes[i] == b'"' {
             let start = i;
             i += 1;
             while i < len {
-                if bytes[i] == b'\\' {
-                    i = (i + 2).min(len);
+                let ch = next_char(line, i);
+                if ch == '\\' {
+                    i += ch.len_utf8();
+                    if i < len {
+                        let escaped = next_char(line, i);
+                        i += escaped.len_utf8();
+                    }
                     continue;
                 }
-                if bytes[i] == b'"' {
-                    i += 1;
+                i += ch.len_utf8();
+                if ch == '"' {
                     break;
                 }
-                i += 1;
             }
             out.push((start..i, FG_STRING));
             continue;
         }
-        // Lifetime or char literal
+
+        // Char literal (handles `'a'`, `'é'`, `'\''`, `'\n'`) or lifetime (`'a`, `'static`)
         if bytes[i] == b'\'' {
             let start = i;
             i += 1;
-            if i + 1 < len && bytes[i + 1] == b'\'' {
-                i += 2;
-                out.push((start..i, FG_STRING));
-                continue;
-            }
-            if i < len && (bytes[i].is_ascii_alphabetic() || bytes[i] == b'_') {
-                while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                    i += 1;
+            if i < len {
+                let first = next_char(line, i);
+                if first == '\\' {
+                    // Escaped char literal like `'\''` or `'\n'`
+                    let mut j = i + first.len_utf8();
+                    if j < len {
+                        let esc = next_char(line, j);
+                        j += esc.len_utf8();
+                        while j < len && bytes[j] != b'\'' {
+                            let c = next_char(line, j);
+                            j += c.len_utf8();
+                            if j - start > 10 {
+                                break;
+                            }
+                        }
+                        if j < len && bytes[j] == b'\'' {
+                            i = j + 1;
+                            out.push((start..i, FG_STRING));
+                            continue;
+                        }
+                    }
+                } else {
+                    let after_first = i + first.len_utf8();
+                    if after_first < len && bytes[after_first] == b'\'' {
+                        i = after_first + 1;
+                        out.push((start..i, FG_STRING));
+                        continue;
+                    }
+                    // Lifetime `'a`, `'static`
+                    if first.is_ascii_alphabetic() || first == '_' {
+                        while i < len
+                            && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_')
+                        {
+                            i += 1;
+                        }
+                        out.push((start..i, FG_NUMBER));
+                        continue;
+                    }
                 }
-                out.push((start..i, FG_NUMBER));
-                continue;
             }
             out.push((start..i, FG_DEFAULT));
             continue;
         }
+
         // Number literal
         if bytes[i].is_ascii_digit() {
             let start = i;
@@ -205,6 +292,7 @@ fn tokenize_rust_line(line: &str) -> Vec<(std::ops::Range<usize>, Color)> {
             out.push((start..i, FG_NUMBER));
             continue;
         }
+
         // Identifier / keyword / type / macro / fn call
         if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
             let start = i;
@@ -219,7 +307,11 @@ fn tokenize_rust_line(line: &str) -> Vec<(std::ops::Range<usize>, Color)> {
             }
             let color = if is_rust_keyword(word) {
                 FG_KEYWORD
-            } else if word.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
+            } else if word
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_uppercase())
+                .unwrap_or(false)
                 || is_rust_primitive(word)
             {
                 FG_TYPE
@@ -232,14 +324,54 @@ fn tokenize_rust_line(line: &str) -> Vec<(std::ops::Range<usize>, Color)> {
             continue;
         }
 
-        // Non-ASCII or punctuation chunk
+        // Advance safely by 1 full UTF-8 character
         let start = i;
-        let ch = line[i..].chars().next().unwrap();
+        let ch = next_char(line, i);
         i += ch.len_utf8();
         out.push((start..i, FG_DEFAULT));
     }
 
     out
+}
+
+fn next_char(s: &str, byte_idx: usize) -> char {
+    s[byte_idx..].chars().next().unwrap_or('\0')
+}
+
+fn scan_raw_string(line: &str, start: usize) -> Option<usize> {
+    let bytes = line.as_bytes();
+    let mut i = start;
+    if bytes.get(i) == Some(&b'b') {
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'r') {
+        return None;
+    }
+    i += 1;
+    let mut hashes = 0usize;
+    while bytes.get(i) == Some(&b'#') {
+        hashes += 1;
+        i += 1;
+    }
+    if bytes.get(i) != Some(&b'"') {
+        return None;
+    }
+    i += 1; // past opening `"`
+    while i < bytes.len() {
+        let ch = next_char(line, i);
+        i += ch.len_utf8();
+        if ch == '"' {
+            let mut matched = 0usize;
+            while matched < hashes && bytes.get(i + matched) == Some(&b'#') {
+                matched += 1;
+            }
+            if matched == hashes {
+                return Some(i + matched);
+            }
+        }
+    }
+    // Unclosed multi-line raw string: highlight to end of line safely
+    Some(line.len())
 }
 
 fn is_rust_keyword(w: &str) -> bool {
@@ -296,14 +428,43 @@ fn is_rust_primitive(w: &str) -> bool {
             | "u32"
             | "u64"
             | "u128"
-            | "usize"
             | "i8"
             | "i16"
             | "i32"
             | "i64"
             | "i128"
             | "isize"
+            | "usize"
             | "f32"
             | "f64"
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_unicode_escapes_raw_strings_and_escaped_chars_without_panicking() {
+        let nasty_lines = [
+            r##"let s = "hello \é world";"##,
+            r##"let raw = r#"path\é\foo"#;"##,
+            r##"let c = '\''; let u = 'é'; let q = '"';"##,
+            r##"let tail = "\🔥";"##,
+        ];
+        for text in nasty_lines {
+            let dl = DiffLine {
+                kind: DiffLineKind::Added,
+                old_line: None,
+                new_line: Some(1),
+                text: text.to_string(),
+                emphasized_spans: vec![(0, text.len())],
+            };
+            let spans = highlight_diff_line(&dl, true, 0);
+            let rejoined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+            assert_eq!(rejoined, text);
+            // Also verify horizontal scrolling doesn't panic on Unicode
+            let _ = highlight_diff_line(&dl, true, 12);
+        }
+    }
 }

@@ -1,13 +1,16 @@
 use std::collections::{BTreeMap, HashSet};
-use std::fs;
-use std::path::Path;
+use std::sync::Arc;
 
+use ratatui::widgets::ListState;
+
+use crate::git::read_file_at_target;
 use crate::model::{AiEnrichment, BlastRadiusRef, ImpactCategory, ItemId, ReviewMap};
+use crate::state_store::{load_reviewed_items, save_reviewed_items};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupMode {
     Impact,
-    AiChapters,
+    Chapters,
     Crate,
     Files,
 }
@@ -16,7 +19,7 @@ impl GroupMode {
     pub fn label(self) -> &'static str {
         match self {
             GroupMode::Impact => "1:Impact",
-            GroupMode::AiChapters => "2:Chapters",
+            GroupMode::Chapters => "2:Chapters",
             GroupMode::Crate => "3:Crate",
             GroupMode::Files => "4:Files",
         }
@@ -25,7 +28,7 @@ impl GroupMode {
     pub fn all() -> [GroupMode; 4] {
         [
             GroupMode::Impact,
-            GroupMode::AiChapters,
+            GroupMode::Chapters,
             GroupMode::Crate,
             GroupMode::Files,
         ]
@@ -46,7 +49,7 @@ pub enum MapRow {
         key: String,
         title: String,
         subtitle: Option<String>,
-        count: usize,
+        item_ids: Vec<ItemId>,
         reviewed_count: usize,
         collapsed: bool,
     },
@@ -60,7 +63,7 @@ pub enum MapRow {
 pub enum CodeViewTarget {
     /// Focused symbol diff from the ReviewMap.
     Item(ItemId),
-    /// Read-only context view of an unchanged external blast-radius caller!
+    /// Read-only revision-exact context view of an unchanged external blast-radius caller!
     ExternalCaller {
         from_item: ItemId,
         file_path: String,
@@ -74,6 +77,7 @@ pub enum CodeViewTarget {
 pub enum LinkChoice {
     ChangedCaller(ItemId),
     ChangedCallee(ItemId),
+    CoveringTest(ItemId),
     ExternalCaller(BlastRadiusRef),
 }
 
@@ -102,10 +106,12 @@ pub enum ModalState {
     Links {
         choices: Vec<LinkChoice>,
         selected: usize,
+        list_state: ListState,
     },
     HerdrSend {
         terminals: Vec<HerdrTerminal>,
         selected_terminal: usize,
+        list_state: ListState,
         note_input: String,
         loading: bool,
         error: Option<String>,
@@ -113,7 +119,7 @@ pub enum ModalState {
 }
 
 pub struct AppState {
-    pub map: ReviewMap,
+    pub map: Arc<ReviewMap>,
     pub ai: Option<AiEnrichment>,
     pub ai_backend_name: String,
     pub ai_clustering: bool,
@@ -124,14 +130,24 @@ pub struct AppState {
     pub hide_noise: bool,
     pub hide_tests: bool,
     pub unreviewed_only: bool,
+    pub hazards_only: bool,
+    /// Optional Subgraph Focus Mode (`f`): show only this symbol + its direct callers/callees/tests.
+    pub subgraph_focus: Option<ItemId>,
     pub search_active: bool,
     pub search_query: String,
+
+    /// Code pane viewing toggles
+    pub zoom_code: bool,
+    pub wrap_code: bool,
+    pub expand_full_symbol: bool,
+    pub code_h_scroll: usize,
 
     pub collapsed_groups: HashSet<String>,
     pub reviewed: HashSet<ItemId>,
 
     pub rows: Vec<MapRow>,
     pub selected_row: usize,
+    pub map_list_state: ListState,
 
     pub code_view: Option<CodeViewTarget>,
     pub code_scroll: usize,
@@ -143,38 +159,52 @@ pub struct AppState {
     pub ai_input: String,
     pub qa_history: Vec<QaEntry>,
     pub qa_scroll: usize,
+    pub qa_follow_tail: bool,
 
     pub modal: ModalState,
     pub status_toast: Option<String>,
     pub should_quit: bool,
+    pub dirty: bool,
 }
 
 impl AppState {
     pub fn new(map: ReviewMap, ai_backend_name: String) -> Self {
+        let reviewed = load_reviewed_items(&map);
         let mut collapsed_groups = HashSet::new();
-        // Start with mechanical ripples collapsed on large diffs so signal pops immediately
-        if map.items.len() > 25 {
+
+        // Auto-collapse noise groups on large diffs ONLY when non-noise items exist!
+        let has_non_noise = map.items.iter().any(|i| !i.category.is_noise());
+        if map.items.len() > 25 && has_non_noise {
             collapsed_groups.insert(format!("cat:{}", ImpactCategory::MechanicalRipple.title()));
             collapsed_groups.insert(format!("cat:{}", ImpactCategory::DocsAndConfig.title()));
         }
 
+        let restored_count = reviewed.len();
         let mut state = Self {
-            map,
+            map: Arc::new(map),
             ai: None,
             ai_backend_name,
             ai_clustering: false,
-            ai_status_msg: None,
+            ai_status_msg: (restored_count > 0)
+                .then(|| format!("Restored {restored_count} reviewed items from cache")),
             group_mode: GroupMode::Impact,
             focus: FocusPane::Map,
             hide_noise: false,
             hide_tests: false,
             unreviewed_only: false,
+            hazards_only: false,
+            subgraph_focus: None,
             search_active: false,
             search_query: String::new(),
+            zoom_code: false,
+            wrap_code: false,
+            expand_full_symbol: false,
+            code_h_scroll: 0,
             collapsed_groups,
-            reviewed: HashSet::new(),
+            reviewed,
             rows: Vec::new(),
             selected_row: 0,
+            map_list_state: ListState::default(),
             code_view: None,
             code_scroll: 0,
             back_stack: Vec::new(),
@@ -184,9 +214,11 @@ impl AppState {
             ai_input: String::new(),
             qa_history: Vec::new(),
             qa_scroll: 0,
+            qa_follow_tail: true,
             modal: ModalState::None,
             status_toast: None,
             should_quit: false,
+            dirty: true,
         };
 
         state.rebuild_rows();
@@ -195,6 +227,11 @@ impl AppState {
     }
 
     pub fn current_item_id(&self) -> Option<ItemId> {
+        if self.focus == FocusPane::Map {
+            if let Some(id) = self.selected_map_item_id() {
+                return Some(id);
+            }
+        }
         match &self.code_view {
             Some(CodeViewTarget::Item(id)) => Some(*id),
             Some(CodeViewTarget::ExternalCaller { from_item, .. }) => Some(*from_item),
@@ -209,9 +246,44 @@ impl AppState {
         }
     }
 
+    /// Returns the subtitle/intent of the currently selected chapter (if in Chapters mode).
+    pub fn active_chapter_banner(&self) -> Option<(String, String)> {
+        if self.group_mode != GroupMode::Chapters {
+            return None;
+        }
+        for idx in (0..=self.selected_row.min(self.rows.len().saturating_sub(1))).rev() {
+            if let Some(MapRow::GroupHeader {
+                title,
+                subtitle: Some(sub),
+                ..
+            }) = self.rows.get(idx)
+            {
+                return Some((title.clone(), sub.clone()));
+            }
+        }
+        None
+    }
+
     pub fn rebuild_rows(&mut self) {
         let prev_selected_id = self.selected_map_item_id();
         let query = self.search_query.trim().to_ascii_lowercase();
+
+        let subgraph_set: Option<HashSet<ItemId>> = self.subgraph_focus.map(|center| {
+            let mut s = HashSet::new();
+            s.insert(center);
+            if let Some(it) = self.map.item(center) {
+                for &c in &it.callers {
+                    s.insert(c);
+                }
+                for &c in &it.callees {
+                    s.insert(c);
+                }
+                for &t in &it.covering_tests {
+                    s.insert(t);
+                }
+            }
+            s
+        });
 
         let visible_ids: Vec<ItemId> = self
             .map
@@ -222,6 +294,11 @@ impl AppState {
                 let Some(item) = self.map.item(id) else {
                     return false;
                 };
+                if let Some(sub) = &subgraph_set {
+                    if !sub.contains(&id) {
+                        return false;
+                    }
+                }
                 if self.hide_noise && item.category.is_noise() {
                     return false;
                 }
@@ -230,6 +307,17 @@ impl AppState {
                 }
                 if self.unreviewed_only && self.reviewed.contains(&id) {
                     return false;
+                }
+                if self.hazards_only {
+                    let has_static = !item.hazards.is_empty();
+                    let has_ai = self
+                        .ai
+                        .as_ref()
+                        .map(|a| a.risk_flags.contains_key(&id))
+                        .unwrap_or(false);
+                    if !has_static && !has_ai {
+                        return false;
+                    }
                 }
                 if !query.is_empty() {
                     let hay = format!(
@@ -262,10 +350,11 @@ impl AppState {
                     self.push_group(&mut rows, key, cat.title().to_string(), None, ids);
                 }
             }
-            GroupMode::AiChapters => {
+            GroupMode::Chapters => {
+                let visible_set: HashSet<ItemId> = visible_ids.iter().copied().collect();
+                let mut covered: HashSet<ItemId> = HashSet::new();
+
                 if let Some(ai) = &self.ai {
-                    let visible_set: HashSet<ItemId> = visible_ids.iter().copied().collect();
-                    let mut covered: HashSet<ItemId> = HashSet::new();
                     for (idx, chapter) in ai.chapters.iter().enumerate() {
                         let ids: Vec<ItemId> = chapter
                             .item_ids
@@ -279,37 +368,53 @@ impl AppState {
                         for &id in &ids {
                             covered.insert(id);
                         }
-                        let key = format!("chap:{idx}");
+                        let key = format!("chap:ai:{idx}");
                         self.push_group(
                             &mut rows,
                             key,
-                            chapter.title.clone(),
+                            format!("★ {}", chapter.title),
                             Some(chapter.intent.clone()),
                             ids,
                         );
                     }
-                    let ungrouped: Vec<ItemId> = visible_ids
-                        .iter()
-                        .copied()
-                        .filter(|id| !covered.contains(id))
-                        .collect();
-                    if !ungrouped.is_empty() {
+                } else {
+                    // Deterministic connected-component chapters work with ZERO AI!
+                    for (idx, chapter) in self.map.deterministic_chapters.iter().enumerate() {
+                        let ids: Vec<ItemId> = chapter
+                            .item_ids
+                            .iter()
+                            .copied()
+                            .filter(|id| visible_set.contains(id))
+                            .collect();
+                        if ids.is_empty() {
+                            continue;
+                        }
+                        for &id in &ids {
+                            covered.insert(id);
+                        }
+                        let key = format!("chap:det:{idx}");
                         self.push_group(
                             &mut rows,
-                            "chap:other".into(),
-                            "Other Changed Items".into(),
-                            None,
-                            ungrouped,
+                            key,
+                            chapter.title.clone(),
+                            Some(chapter.subtitle.clone()),
+                            ids,
                         );
                     }
-                } else {
-                    // No AI chapters yet; show hint group or fall back cleanly
+                }
+
+                let ungrouped: Vec<ItemId> = visible_ids
+                    .iter()
+                    .copied()
+                    .filter(|id| !covered.contains(id))
+                    .collect();
+                if !ungrouped.is_empty() {
                     self.push_group(
                         &mut rows,
-                        "chap:pending".into(),
-                        "Press [C] to generate AI Intent Chapters".into(),
+                        "chap:other".into(),
+                        "Tests, Ripples & Other".into(),
                         None,
-                        visible_ids,
+                        ungrouped,
                     );
                 }
             }
@@ -345,6 +450,7 @@ impl AppState {
 
         if self.rows.is_empty() {
             self.selected_row = 0;
+            self.map_list_state.select(None);
         } else if let Some(prev_id) = prev_selected_id {
             if let Some(pos) = self
                 .rows
@@ -355,8 +461,28 @@ impl AppState {
             } else {
                 self.selected_row = self.selected_row.min(self.rows.len() - 1);
             }
+            self.map_list_state.select(Some(self.selected_row));
         } else {
             self.selected_row = self.selected_row.min(self.rows.len() - 1);
+            self.map_list_state.select(Some(self.selected_row));
+        }
+
+        self.sync_code_view_to_selection();
+        self.dirty = true;
+    }
+
+    fn sync_code_view_to_selection(&mut self) {
+        if let Some(MapRow::Item { id }) = self.rows.get(self.selected_row) {
+            let needs_update = match &self.code_view {
+                Some(CodeViewTarget::Item(cur)) => *cur != *id,
+                Some(CodeViewTarget::ExternalCaller { .. }) => false,
+                None => true,
+            };
+            if needs_update {
+                self.code_view = Some(CodeViewTarget::Item(*id));
+                self.code_scroll = 0;
+                self.code_h_scroll = 0;
+            }
         }
     }
 
@@ -374,7 +500,7 @@ impl AppState {
             key,
             title,
             subtitle,
-            count: ids.len(),
+            item_ids: ids.clone(),
             reviewed_count,
             collapsed,
         });
@@ -392,9 +518,11 @@ impl AppState {
             .position(|r| matches!(r, MapRow::Item { .. }))
         {
             self.selected_row = pos;
+            self.map_list_state.select(Some(pos));
             if let MapRow::Item { id } = self.rows[pos] {
                 self.code_view = Some(CodeViewTarget::Item(id));
                 self.code_scroll = 0;
+                self.code_h_scroll = 0;
             }
         }
     }
@@ -406,9 +534,38 @@ impl AppState {
         let max_idx = self.rows.len().saturating_sub(1) as isize;
         let next = (self.selected_row as isize + delta).clamp(0, max_idx) as usize;
         self.selected_row = next;
+        self.map_list_state.select(Some(next));
         if let Some(MapRow::Item { id }) = self.rows.get(next) {
             self.code_view = Some(CodeViewTarget::Item(*id));
             self.code_scroll = 0;
+            self.code_h_scroll = 0;
+        }
+        self.dirty = true;
+    }
+
+    /// Jumps to the previous (`delta < 0`) or next (`delta > 0`) group header (`{` / `}`).
+    pub fn jump_group_header(&mut self, forward: bool) {
+        if self.rows.is_empty() {
+            return;
+        }
+        if forward {
+            for idx in (self.selected_row + 1)..self.rows.len() {
+                if matches!(self.rows[idx], MapRow::GroupHeader { .. }) {
+                    self.selected_row = idx;
+                    self.map_list_state.select(Some(idx));
+                    self.dirty = true;
+                    return;
+                }
+            }
+        } else {
+            for idx in (0..self.selected_row).rev() {
+                if matches!(self.rows[idx], MapRow::GroupHeader { .. }) {
+                    self.selected_row = idx;
+                    self.map_list_state.select(Some(idx));
+                    self.dirty = true;
+                    return;
+                }
+            }
         }
     }
 
@@ -421,37 +578,88 @@ impl AppState {
         }
     }
 
+    /// Bulk-marks an entire group header as reviewed (or unreviewed if all are already reviewed).
+    pub fn bulk_toggle_group_reviewed(&mut self) {
+        let Some(MapRow::GroupHeader {
+            title, item_ids, ..
+        }) = self.rows.get(self.selected_row).cloned()
+        else {
+            self.status_toast = Some("Move cursor onto a group header to bulk-mark with [M]".into());
+            return;
+        };
+        let all_done = item_ids.iter().all(|id| self.reviewed.contains(id));
+        if all_done {
+            for id in &item_ids {
+                self.reviewed.remove(id);
+            }
+            self.status_toast = Some(format!("Unmarked {} items in `{title}`", item_ids.len()));
+        } else {
+            for id in &item_ids {
+                self.reviewed.insert(*id);
+            }
+            self.status_toast = Some(format!("Marked {} items reviewed in `{title}`", item_ids.len()));
+        }
+        save_reviewed_items(&self.map, &self.reviewed);
+        self.rebuild_rows();
+    }
+
+    /// Fixes the `r`/`R` bug with `[u]` (`unreviewed_only`):
+    /// captures whether the current item disappeared from `rows` so we never skip the next item!
     pub fn toggle_reviewed(&mut self, advance_next: bool) {
         let Some(id) = self.current_item_id() else {
             return;
         };
-        if !self.reviewed.remove(&id) {
+        let now_reviewed = if self.reviewed.contains(&id) {
+            self.reviewed.remove(&id);
+            false
+        } else {
             self.reviewed.insert(id);
-        }
+            true
+        };
+        save_reviewed_items(&self.map, &self.reviewed);
+
+        let disappeared = self.unreviewed_only && now_reviewed;
         self.rebuild_rows();
 
         if advance_next {
-            self.jump_next_unreviewed();
+            if disappeared {
+                // Under `[u]`, the reviewed item was removed and `selected_row` already shifted onto
+                // the next row (which may be a group header or the next unreviewed item!).
+                self.select_item_at_or_after(self.selected_row);
+            } else {
+                self.jump_next_unreviewed();
+            }
         }
+    }
+
+    fn select_item_at_or_after(&mut self, start_idx: usize) {
+        if self.rows.is_empty() {
+            self.status_toast = Some("All visible items marked reviewed!".into());
+            return;
+        }
+        let len = self.rows.len();
+        for offset in 0..len {
+            let idx = (start_idx + offset) % len;
+            if let MapRow::Item { id } = self.rows[idx] {
+                if !self.reviewed.contains(&id) {
+                    self.selected_row = idx;
+                    self.map_list_state.select(Some(idx));
+                    self.code_view = Some(CodeViewTarget::Item(id));
+                    self.code_scroll = 0;
+                    self.code_h_scroll = 0;
+                    return;
+                }
+            }
+        }
+        self.status_toast = Some("All visible items marked reviewed!".into());
     }
 
     pub fn jump_next_unreviewed(&mut self) {
         if self.rows.is_empty() {
             return;
         }
-        let len = self.rows.len();
-        for offset in 1..=len {
-            let idx = (self.selected_row + offset) % len;
-            if let MapRow::Item { id } = self.rows[idx] {
-                if !self.reviewed.contains(&id) {
-                    self.selected_row = idx;
-                    self.code_view = Some(CodeViewTarget::Item(id));
-                    self.code_scroll = 0;
-                    return;
-                }
-            }
-        }
-        self.status_toast = Some("All visible items marked reviewed!".into());
+        let start = (self.selected_row + 1) % self.rows.len();
+        self.select_item_at_or_after(start);
     }
 
     pub fn jump_to_item(&mut self, target_id: ItemId, record_history: bool) {
@@ -464,17 +672,44 @@ impl AppState {
             }
         }
 
-        // Ensure target item's group is expanded if hidden inside a collapsed group
+        // If target is hidden by a filter or collapsed group (in ANY mode, including Chapters!),
+        // clear the blocking constraint so Map & Code stay 100% synchronized.
+        let mut need_rebuild = false;
         if let Some(item) = self.map.item(target_id) {
-            let key = match self.group_mode {
-                GroupMode::Impact => format!("cat:{}", item.category.title()),
-                GroupMode::Crate => format!("crate:{}", item.crate_name),
-                GroupMode::Files => format!("file:{}", item.file_path),
-                GroupMode::AiChapters => String::new(),
-            };
-            if !key.is_empty() && self.collapsed_groups.remove(&key) {
-                self.rebuild_rows();
+            if self.hide_noise && item.category.is_noise() {
+                self.hide_noise = false;
+                need_rebuild = true;
             }
+            if self.hide_tests && item.category == ImpactCategory::Tests {
+                self.hide_tests = false;
+                need_rebuild = true;
+            }
+            if self.unreviewed_only && self.reviewed.contains(&target_id) {
+                self.unreviewed_only = false;
+                need_rebuild = true;
+            }
+            if self.hazards_only && item.hazards.is_empty() {
+                self.hazards_only = false;
+                need_rebuild = true;
+            }
+            if !self.search_query.is_empty() {
+                self.search_query.clear();
+                need_rebuild = true;
+            }
+            // Expand all collapsed groups if target isn't currently visible
+            if !self
+                .rows
+                .iter()
+                .any(|r| matches!(r, MapRow::Item { id } if *id == target_id))
+                && !self.collapsed_groups.is_empty()
+            {
+                self.collapsed_groups.clear();
+                need_rebuild = true;
+            }
+        }
+
+        if need_rebuild {
+            self.rebuild_rows();
         }
 
         if let Some(pos) = self
@@ -483,17 +718,21 @@ impl AppState {
             .position(|r| matches!(r, MapRow::Item { id } if *id == target_id))
         {
             self.selected_row = pos;
+            self.map_list_state.select(Some(pos));
         }
         self.code_view = Some(CodeViewTarget::Item(target_id));
         self.code_scroll = 0;
+        self.code_h_scroll = 0;
+        self.dirty = true;
     }
 
     pub fn navigate_back(&mut self) {
-        // If currently viewing an unchanged external caller, pop back to its originating item first
         if let Some(CodeViewTarget::ExternalCaller { from_item, .. }) = &self.code_view {
             let id = *from_item;
             self.code_view = Some(CodeViewTarget::Item(id));
             self.code_scroll = 0;
+            self.code_h_scroll = 0;
+            self.dirty = true;
             return;
         }
         if let Some(prev_id) = self.back_stack.pop() {
@@ -513,17 +752,25 @@ impl AppState {
         }
     }
 
+    /// Opens an unchanged external blast-radius caller at the EXACT `head_ref` revision
+    /// and centers the highlighted `▶` target line in the viewport!
     pub fn open_external_caller(&mut self, from_item: ItemId, ext: &BlastRadiusRef) {
-        let full_path = self.map.target.repo_root.join(&ext.file_path);
-        let lines = read_context_lines(&full_path, ext.line, 25);
+        let lines = read_context_lines_at_target(&self.map.target, &ext.file_path, ext.line, 25);
+        let focus_idx = lines
+            .iter()
+            .position(|(ln, _)| *ln == ext.line)
+            .unwrap_or(0);
         self.code_view = Some(CodeViewTarget::ExternalCaller {
             from_item,
             file_path: ext.file_path.clone(),
             focus_line: ext.line,
             lines,
         });
-        self.code_scroll = 0;
+        // Position focus line comfortably near the top third of the viewport (never off-screen!)
+        self.code_scroll = focus_idx.saturating_sub(8);
+        self.code_h_scroll = 0;
         self.focus = FocusPane::Code;
+        self.dirty = true;
     }
 
     pub fn open_links_modal(&mut self) {
@@ -541,19 +788,44 @@ impl AppState {
         for &callee in &item.callees {
             choices.push(LinkChoice::ChangedCallee(callee));
         }
+        for &test_id in &item.covering_tests {
+            choices.push(LinkChoice::CoveringTest(test_id));
+        }
         for ext in &item.unchanged_callers {
             choices.push(LinkChoice::ExternalCaller(ext.clone()));
         }
 
         if choices.is_empty() {
-            self.status_toast = Some("No caller/callee links for this item".into());
+            self.status_toast = Some("No caller/callee/test links for this item".into());
             return;
         }
 
+        let mut ls = ListState::default();
+        ls.select(Some(0));
         self.modal = ModalState::Links {
             choices,
             selected: 0,
+            list_state: ls,
         };
+        self.dirty = true;
+    }
+
+    pub fn toggle_subgraph_focus(&mut self) {
+        if self.subgraph_focus.is_some() {
+            self.subgraph_focus = None;
+            self.status_toast = Some("Exited subgraph focus mode".into());
+        } else if let Some(id) = self.current_item_id() {
+            let name = self
+                .map
+                .item(id)
+                .map(|i| i.name.clone())
+                .unwrap_or_default();
+            self.subgraph_focus = Some(id);
+            self.status_toast = Some(format!(
+                "Subgraph focus: `{name}` + callers/callees/tests (press [f] or [Esc] to exit)"
+            ));
+        }
+        self.rebuild_rows();
     }
 
     pub fn scroll_code(&mut self, delta: isize) {
@@ -561,19 +833,36 @@ impl AppState {
             Some(CodeViewTarget::Item(id)) => self
                 .map
                 .item(*id)
-                .map(|i| i.diff_lines.len())
+                .map(|i| {
+                    if self.expand_full_symbol {
+                        i.full_diff_lines.len()
+                    } else {
+                        i.diff_lines.len()
+                    }
+                })
                 .unwrap_or(0),
             Some(CodeViewTarget::ExternalCaller { lines, .. }) => lines.len(),
             None => 0,
         };
-        let max_scroll = max_lines.saturating_sub(5) as isize;
+        let max_scroll = max_lines.saturating_sub(3) as isize;
         self.code_scroll = (self.code_scroll as isize + delta).clamp(0, max_scroll) as usize;
+        self.dirty = true;
+    }
+
+    pub fn pan_code_horizontal(&mut self, delta: isize) {
+        self.code_h_scroll = (self.code_h_scroll as isize + delta).clamp(0, 300) as usize;
+        self.dirty = true;
     }
 }
 
-fn read_context_lines(path: &Path, focus_line: usize, radius: usize) -> Vec<(usize, String)> {
-    let Ok(content) = fs::read_to_string(path) else {
-        return vec![(focus_line, "<unable to read file>".to_string())];
+fn read_context_lines_at_target(
+    target: &crate::model::DiffTarget,
+    rel_path: &str,
+    focus_line: usize,
+    radius: usize,
+) -> Vec<(usize, String)> {
+    let Some(content) = read_file_at_target(target, rel_path) else {
+        return vec![(focus_line, "<unable to read file at target revision>".to_string())];
     };
     let all: Vec<&str> = content.lines().collect();
     if all.is_empty() {
@@ -585,3 +874,70 @@ fn read_context_lines(path: &Path, focus_line: usize, radius: usize) -> Vec<(usi
         .map(|ln| (ln, all[ln - 1].to_string()))
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::analyze::{AnalyzeOptions, analyze_diff};
+    use crate::model::{DiffTarget, FileStatus, RawFileDiff, RawHunk};
+    use std::path::PathBuf;
+
+    #[test]
+    fn toggle_reviewed_with_unreviewed_only_never_skips_next_item() {
+        let new_src = r#"
+pub fn alpha() -> u32 { 1 }
+pub fn beta() -> u32 { 2 }
+pub fn gamma() -> u32 { 3 }
+"#;
+        let file = RawFileDiff {
+            old_path: None,
+            new_path: Some("src/lib.rs".into()),
+            status: FileStatus::Added,
+            old_content: None,
+            new_content: Some(new_src.into()),
+            is_binary: false,
+            hunks: vec![RawHunk {
+                old_start: 0,
+                old_count: 0,
+                new_start: 1,
+                new_count: 4,
+                added_lines: vec![1, 2, 3, 4],
+                removed_lines: vec![],
+            }],
+        };
+
+        let map = analyze_diff(
+            DiffTarget {
+                repo_root: PathBuf::from("/nonexistent-no-persist"),
+                spec: "HEAD".into(),
+                base_ref: None,
+                head_ref: None,
+                title: "test".into(),
+            },
+            &[file],
+            &AnalyzeOptions {
+                scan_blast_radius: false,
+                max_blast_refs_per_item: 5,
+            },
+        );
+
+        let mut app = AppState::new(map, "none".into());
+        app.unreviewed_only = true;
+        app.rebuild_rows();
+
+        let mut visited = Vec::new();
+        for _ in 0..3 {
+            let cur = app.current_item_id().expect("expected unreviewed item");
+            // Map selection and Code pane must stay in sync
+            assert_eq!(app.selected_map_item_id(), Some(cur));
+            visited.push(app.map.items[cur].name.clone());
+            app.toggle_reviewed(true);
+        }
+
+        // All 3 functions must be visited in sequence — none skipped!
+        assert_eq!(visited.len(), 3);
+        let unique: HashSet<_> = visited.iter().collect();
+        assert_eq!(unique.len(), 3);
+    }
+}
+

@@ -2,26 +2,35 @@ pub mod highlight;
 pub mod state;
 pub mod ui;
 
+use std::env;
 use std::io;
+use std::panic;
+use std::process::Command;
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Result;
-use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyModifiers};
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
+use ratatui::widgets::ListState;
 
 use crate::ai::{AiBackendKind, AsyncBridge, WorkerEvent, create_backend};
 use crate::model::ReviewMap;
-use crate::tui::state::{AppState, FocusPane, GroupMode, LinkChoice, MapRow, ModalState, QaEntry};
+use crate::tui::state::{
+    AppState, CodeViewTarget, FocusPane, GroupMode, LinkChoice, MapRow, ModalState, QaEntry,
+};
 
 pub fn run_tui(map: ReviewMap, ai_kind: AiBackendKind) -> Result<()> {
     let backend = create_backend(ai_kind);
     let bridge = AsyncBridge::new(backend);
     let mut app = AppState::new(map, bridge.backend_name());
+
+    install_panic_hook();
 
     enable_raw_mode()?;
     let mut stdout = io::stdout();
@@ -31,11 +40,24 @@ pub fn run_tui(map: ReviewMap, ai_kind: AiBackendKind) -> Result<()> {
 
     let res = run_event_loop(&mut terminal, &mut app, &bridge);
 
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-
+    restore_terminal(&mut terminal);
     res
+}
+
+fn install_panic_hook() {
+    let prev = panic::take_hook();
+    panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let mut out = io::stdout();
+        let _ = execute!(out, LeaveAlternateScreen);
+        prev(info);
+    }));
+}
+
+fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) {
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = terminal.show_cursor();
 }
 
 fn run_event_loop(
@@ -44,31 +66,92 @@ fn run_event_loop(
     bridge: &AsyncBridge,
 ) -> Result<()> {
     while !app.should_quit {
-        drain_worker_events(app, bridge);
-        terminal.draw(|f| ui::render(f, app))?;
+        if drain_worker_events(app, bridge) {
+            app.dirty = true;
+        }
+        if app.dirty {
+            terminal.draw(|f| ui::render(f, app))?;
+            app.dirty = false;
+        }
 
         if event::poll(Duration::from_millis(80))? {
-            if let Event::Key(key) = event::read()? {
-                handle_key(app, bridge, key);
+            match event::read()? {
+                Event::Key(key) if key.kind == KeyEventKind::Press => {
+                    if let Some(open_req) = handle_key(app, bridge, key) {
+                        open_in_editor(terminal, &open_req.0, open_req.1);
+                    }
+                    app.dirty = true;
+                }
+                Event::Resize(_, _) => {
+                    app.dirty = true;
+                }
+                _ => {}
             }
         }
     }
     Ok(())
 }
 
-fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) {
+fn open_in_editor(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    abs_path: &std::path::Path,
+    line: usize,
+) {
+    let editor = env::var("VISUAL")
+        .or_else(|_| env::var("EDITOR"))
+        .unwrap_or_else(|_| "vi".to_string());
+
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = terminal.show_cursor();
+
+    let mut parts = editor.split_whitespace();
+    if let Some(bin) = parts.next() {
+        let mut cmd = Command::new(bin);
+        for arg in parts {
+            cmd.arg(arg);
+        }
+        let base = std::path::Path::new(bin)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(bin);
+        match base {
+            "nvim" | "vim" | "vi" | "hx" | "nano" | "emacs" => {
+                cmd.arg(format!("+{line}")).arg(abs_path);
+            }
+            "code" | "cursor" | "zed" => {
+                cmd.arg("--goto")
+                    .arg(format!("{}:{line}", abs_path.display()));
+            }
+            _ => {
+                cmd.arg(abs_path);
+            }
+        }
+        let _ = cmd.status();
+    }
+
+    let _ = enable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
+    let _ = terminal.clear();
+}
+
+fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) -> bool {
+    let mut changed = false;
     while let Some(ev) = bridge.try_recv() {
+        changed = true;
         match ev {
             WorkerEvent::ClusterDone(Ok(enrichment)) => {
                 let chap_count = enrichment.chapters.len();
                 let risk_count = enrichment.risk_flags.len();
                 app.ai = Some(enrichment);
                 app.ai_clustering = false;
+                // Do NOT yank the user out of their current view mode mid-review!
                 app.ai_status_msg = Some(format!(
-                    "AI enriched: {chap_count} intent chapters, {risk_count} risk flags (press [2] for Chapters)"
+                    "AI enriched: {chap_count} intent chapters, {risk_count} risk flags — press [2] for Chapters"
                 ));
-                app.group_mode = GroupMode::AiChapters;
-                app.rebuild_rows();
+                if app.group_mode == GroupMode::Chapters {
+                    app.rebuild_rows();
+                }
             }
             WorkerEvent::ClusterDone(Err(err)) => {
                 app.ai_clustering = false;
@@ -81,11 +164,13 @@ fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) {
                         Ok(ans) => entry.answer = ans,
                         Err(err) => entry.answer = format!("Error: {err}"),
                     }
+                    app.qa_follow_tail = true;
                 }
             }
             WorkerEvent::HerdrTerminals(res) => {
                 if let ModalState::HerdrSend {
                     terminals,
+                    list_state,
                     loading,
                     error,
                     ..
@@ -93,7 +178,12 @@ fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) {
                 {
                     *loading = false;
                     match res {
-                        Ok(list) => *terminals = list,
+                        Ok(list) => {
+                            if !list.is_empty() {
+                                list_state.select(Some(0));
+                            }
+                            *terminals = list;
+                        }
                         Err(e) => *error = Some(e),
                     }
                 }
@@ -104,15 +194,20 @@ fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) {
             },
         }
     }
+    changed
 }
 
-fn handle_key(app: &mut AppState, bridge: &AsyncBridge, key: KeyEvent) {
-    // Always clear transient toast on next keypress
+/// Returns `Some((abs_path, line))` when the user presses `o` to open in `$EDITOR`.
+fn handle_key(
+    app: &mut AppState,
+    bridge: &AsyncBridge,
+    key: KeyEvent,
+) -> Option<(std::path::PathBuf, usize)> {
     app.status_toast = None;
 
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.should_quit = true;
-        return;
+        return None;
     }
 
     // 1. Active modal handling
@@ -121,15 +216,15 @@ fn handle_key(app: &mut AppState, bridge: &AsyncBridge, key: KeyEvent) {
             if matches!(key.code, KeyCode::Esc | KeyCode::F(1) | KeyCode::Char('q')) {
                 app.modal = ModalState::None;
             }
-            return;
+            return None;
         }
         ModalState::Links { .. } => {
             handle_links_modal_key(app, key);
-            return;
+            return None;
         }
         ModalState::HerdrSend { .. } => {
             handle_herdr_modal_key(app, bridge, key);
-            return;
+            return None;
         }
         ModalState::None => {}
     }
@@ -155,7 +250,7 @@ fn handle_key(app: &mut AppState, bridge: &AsyncBridge, key: KeyEvent) {
             }
             _ => {}
         }
-        return;
+        return None;
     }
 
     // 3. AI Q&A input mode
@@ -182,8 +277,9 @@ fn handle_key(app: &mut AppState, bridge: &AsyncBridge, key: KeyEvent) {
                             answer: String::new(),
                             pending: true,
                         });
+                        app.qa_follow_tail = true;
                         app.ai_input.clear();
-                        bridge.trigger_qa(app.map.clone(), item_id, q, qa_index);
+                        bridge.trigger_qa(Arc::clone(&app.map), item_id, q, qa_index);
                     }
                 }
             }
@@ -195,32 +291,51 @@ fn handle_key(app: &mut AppState, bridge: &AsyncBridge, key: KeyEvent) {
             }
             _ => {}
         }
-        return;
+        return None;
     }
 
     // 4. Global & pane shortcuts
     match key.code {
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::F(1) => app.modal = ModalState::Help,
+        KeyCode::Esc => {
+            // Clear active search, subgraph focus, or zoom cleanly in normal mode
+            if !app.search_query.is_empty() {
+                app.search_query.clear();
+                app.rebuild_rows();
+                app.status_toast = Some("Cleared search filter".into());
+            } else if app.subgraph_focus.is_some() {
+                app.subgraph_focus = None;
+                app.rebuild_rows();
+                app.status_toast = Some("Exited subgraph focus mode".into());
+            } else if app.zoom_code {
+                app.zoom_code = false;
+            }
+        }
         KeyCode::Tab => {
-            app.focus = match app.focus {
-                FocusPane::Map => FocusPane::Code,
-                FocusPane::Code => {
-                    if app.ai_drawer_open {
-                        FocusPane::AiDrawer
-                    } else {
-                        FocusPane::Map
+            if app.zoom_code {
+                app.zoom_code = false;
+                app.focus = FocusPane::Map;
+            } else {
+                app.focus = match app.focus {
+                    FocusPane::Map => FocusPane::Code,
+                    FocusPane::Code => {
+                        if app.ai_drawer_open {
+                            FocusPane::AiDrawer
+                        } else {
+                            FocusPane::Map
+                        }
                     }
-                }
-                FocusPane::AiDrawer => FocusPane::Map,
-            };
+                    FocusPane::AiDrawer => FocusPane::Map,
+                };
+            }
         }
         KeyCode::Char('1') => {
             app.group_mode = GroupMode::Impact;
             app.rebuild_rows();
         }
         KeyCode::Char('2') => {
-            app.group_mode = GroupMode::AiChapters;
+            app.group_mode = GroupMode::Chapters;
             app.rebuild_rows();
         }
         KeyCode::Char('3') => {
@@ -239,6 +354,10 @@ fn handle_key(app: &mut AppState, bridge: &AsyncBridge, key: KeyEvent) {
             app.hide_tests = !app.hide_tests;
             app.rebuild_rows();
         }
+        KeyCode::Char('!') => {
+            app.hazards_only = !app.hazards_only;
+            app.rebuild_rows();
+        }
         KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             app.scroll_code(15);
         }
@@ -249,14 +368,54 @@ fn handle_key(app: &mut AppState, bridge: &AsyncBridge, key: KeyEvent) {
             app.unreviewed_only = !app.unreviewed_only;
             app.rebuild_rows();
         }
+        KeyCode::Char('z') => {
+            app.zoom_code = !app.zoom_code;
+            if app.zoom_code {
+                app.focus = FocusPane::Code;
+            }
+        }
+        KeyCode::Char('w') => {
+            app.wrap_code = !app.wrap_code;
+            if app.wrap_code {
+                app.code_h_scroll = 0;
+            }
+        }
+        KeyCode::Char('e') => {
+            app.expand_full_symbol = !app.expand_full_symbol;
+            app.code_scroll = 0;
+        }
+        KeyCode::Char('h') | KeyCode::Left => {
+            app.pan_code_horizontal(-8);
+        }
+        KeyCode::Char('l') | KeyCode::Right => {
+            app.pan_code_horizontal(8);
+        }
+        KeyCode::Char('{') => app.jump_group_header(false),
+        KeyCode::Char('}') => app.jump_group_header(true),
         KeyCode::Char('/') => {
             app.search_active = true;
         }
         KeyCode::Char('r') => app.toggle_reviewed(false),
         KeyCode::Char('R') => app.toggle_reviewed(true),
+        KeyCode::Char('M') => app.bulk_toggle_group_reviewed(),
         KeyCode::Char('g') => app.open_links_modal(),
+        KeyCode::Char('f') => app.toggle_subgraph_focus(),
         KeyCode::Char('[') | KeyCode::Backspace => app.navigate_back(),
         KeyCode::Char(']') => app.navigate_forward(),
+        KeyCode::Char('o') => {
+            return match &app.code_view {
+                Some(CodeViewTarget::Item(id)) => app.map.item(*id).map(|it| {
+                    let line = it.new_line_range.or(it.old_line_range).map(|(s, _)| s).unwrap_or(1);
+                    (app.map.target.repo_root.join(&it.file_path), line)
+                }),
+                Some(CodeViewTarget::ExternalCaller {
+                    file_path,
+                    focus_line,
+                    ..
+                }) => Some((app.map.target.repo_root.join(file_path), *focus_line)),
+                None => None,
+            };
+        }
         KeyCode::Char('C') => {
             if !app.ai_clustering {
                 app.ai_clustering = true;
@@ -264,7 +423,7 @@ fn handle_key(app: &mut AppState, bridge: &AsyncBridge, key: KeyEvent) {
                     "Running {} intent clustering & risk analysis in background…",
                     app.ai_backend_name
                 ));
-                bridge.trigger_cluster(app.map.clone());
+                bridge.trigger_cluster(Arc::clone(&app.map));
             }
         }
         KeyCode::Char('?') => {
@@ -284,6 +443,7 @@ fn handle_key(app: &mut AppState, bridge: &AsyncBridge, key: KeyEvent) {
             app.modal = ModalState::HerdrSend {
                 terminals: Vec::new(),
                 selected_terminal: 0,
+                list_state: ListState::default(),
                 note_input: String::new(),
                 loading: true,
                 error: None,
@@ -295,12 +455,18 @@ fn handle_key(app: &mut AppState, bridge: &AsyncBridge, key: KeyEvent) {
         KeyCode::Char('j') | KeyCode::Down => match app.focus {
             FocusPane::Map => app.move_selection(1),
             FocusPane::Code => app.scroll_code(1),
-            FocusPane::AiDrawer => app.qa_scroll = app.qa_scroll.saturating_add(1),
+            FocusPane::AiDrawer => {
+                app.qa_follow_tail = false;
+                app.qa_scroll = app.qa_scroll.saturating_add(1);
+            }
         },
         KeyCode::Char('k') | KeyCode::Up => match app.focus {
             FocusPane::Map => app.move_selection(-1),
             FocusPane::Code => app.scroll_code(-1),
-            FocusPane::AiDrawer => app.qa_scroll = app.qa_scroll.saturating_sub(1),
+            FocusPane::AiDrawer => {
+                app.qa_follow_tail = false;
+                app.qa_scroll = app.qa_scroll.saturating_sub(1);
+            }
         },
         KeyCode::Char(' ') => {
             if app.focus == FocusPane::Map {
@@ -328,12 +494,19 @@ fn handle_key(app: &mut AppState, bridge: &AsyncBridge, key: KeyEvent) {
         }
         _ => {}
     }
+
+    None
 }
 
 fn handle_links_modal_key(app: &mut AppState, key: KeyEvent) {
     let mut jump_action: Option<LinkChoice> = None;
 
-    if let ModalState::Links { choices, selected } = &mut app.modal {
+    if let ModalState::Links {
+        choices,
+        selected,
+        list_state,
+    } = &mut app.modal
+    {
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('g') => {
                 app.modal = ModalState::None;
@@ -342,10 +515,12 @@ fn handle_links_modal_key(app: &mut AppState, key: KeyEvent) {
             KeyCode::Char('j') | KeyCode::Down => {
                 if !choices.is_empty() {
                     *selected = (*selected + 1).min(choices.len() - 1);
+                    list_state.select(Some(*selected));
                 }
             }
             KeyCode::Char('k') | KeyCode::Up => {
                 *selected = selected.saturating_sub(1);
+                list_state.select(Some(*selected));
             }
             KeyCode::Enter => {
                 if let Some(choice) = choices.get(*selected).cloned() {
@@ -360,7 +535,9 @@ fn handle_links_modal_key(app: &mut AppState, key: KeyEvent) {
         let origin = app.current_item_id();
         app.modal = ModalState::None;
         match choice {
-            LinkChoice::ChangedCaller(id) | LinkChoice::ChangedCallee(id) => {
+            LinkChoice::ChangedCaller(id)
+            | LinkChoice::ChangedCallee(id)
+            | LinkChoice::CoveringTest(id) => {
                 app.jump_to_item(id, true);
             }
             LinkChoice::ExternalCaller(ext) => {
@@ -378,6 +555,7 @@ fn handle_herdr_modal_key(app: &mut AppState, bridge: &AsyncBridge, key: KeyEven
     if let ModalState::HerdrSend {
         terminals,
         selected_terminal,
+        list_state,
         note_input,
         ..
     } = &mut app.modal
@@ -390,10 +568,12 @@ fn handle_herdr_modal_key(app: &mut AppState, bridge: &AsyncBridge, key: KeyEven
             KeyCode::Down => {
                 if !terminals.is_empty() {
                     *selected_terminal = (*selected_terminal + 1).min(terminals.len() - 1);
+                    list_state.select(Some(*selected_terminal));
                 }
             }
             KeyCode::Up => {
                 *selected_terminal = selected_terminal.saturating_sub(1);
+                list_state.select(Some(*selected_terminal));
             }
             KeyCode::Backspace => {
                 note_input.pop();
@@ -414,7 +594,7 @@ fn handle_herdr_modal_key(app: &mut AppState, bridge: &AsyncBridge, key: KeyEven
         if let Some(item_id) = app.current_item_id() {
             app.modal = ModalState::None;
             app.status_toast = Some(format!("Sending symbol context to hc terminal `{term_id}`…"));
-            bridge.trigger_herdr_send(term_id, app.map.clone(), item_id, note);
+            bridge.trigger_herdr_send(term_id, Arc::clone(&app.map), item_id, note);
         }
     }
 }

@@ -3,6 +3,7 @@ mod analyze;
 mod git;
 mod lang;
 mod model;
+mod state_store;
 mod tui;
 
 use std::path::PathBuf;
@@ -110,12 +111,16 @@ fn print_dump(map: &ReviewMap, limit: usize) {
         map.target.title, map.target.spec
     );
     println!(
-        "  files: {} | items: {} | +{} -{} | graph edges: {} | unchanged blast hits: {}",
+        "  files: {} | items: {} | git +{}/-{} (items +{}/-{}) | hazards: {} | edges: {} | chapters: {} | blast hits: {}",
         map.stats.total_files,
         map.stats.total_items,
+        map.stats.git_additions,
+        map.stats.git_deletions,
         map.stats.total_additions,
         map.stats.total_deletions,
+        map.stats.hazard_items,
         map.edges.len(),
+        map.deterministic_chapters.len(),
         map.stats.unchanged_caller_hits
     );
     println!("  crates: {}", map.stats.crates_touched.join(", "));
@@ -140,9 +145,14 @@ fn print_dump(map: &ReviewMap, limit: usize) {
                 format!("{vis} ")
             };
             let links = format!(
-                "←{} →{}{}",
+                "←{} →{}{}{}",
                 item.callers.len(),
                 item.callees.len(),
+                if item.covering_tests.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ✓{}t", item.covering_tests.len())
+                },
                 if item.unchanged_callers.is_empty() {
                     String::new()
                 } else {
@@ -154,13 +164,20 @@ fn print_dump(map: &ReviewMap, limit: usize) {
                 .as_deref()
                 .map(|c| format!("{c}::"))
                 .unwrap_or_default();
+            let hazard_tags = if item.hazards.is_empty() {
+                String::new()
+            } else {
+                let tags: Vec<&str> = item.hazards.iter().map(|h| h.kind.badge()).collect();
+                format!(" [{}]", tags.join(","))
+            };
             println!(
-                "  [{:>3}] {:<6} {}{}{}  (+{}/-{})  [{}]  {}",
+                "  [{:>3}] {:<6} {}{}{}{}  (+{}/-{})  [{}]  {}",
                 item.change_kind.badge(),
                 item.kind.short_tag(),
                 vis_pad,
                 container,
                 item.name,
+                hazard_tags,
                 item.additions,
                 item.deletions,
                 item.crate_name,

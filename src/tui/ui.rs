@@ -4,7 +4,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::model::{ChangeKind, DiffLineKind, RiskSeverity};
+use crate::model::{ChangeKind, DiffLineKind, HazardKind, ImpactCategory, RiskSeverity};
 use crate::tui::highlight::{highlight_diff_line, highlight_plain_code_line};
 use crate::tui::state::{
     AppState, CodeViewTarget, FocusPane, GroupMode, LinkChoice, MapRow, ModalState,
@@ -16,10 +16,11 @@ const COLOR_MUTED: Color = Color::Rgb(132, 142, 160);
 const COLOR_GREEN: Color = Color::Rgb(120, 210, 140);
 const COLOR_RED: Color = Color::Rgb(235, 110, 115);
 const COLOR_YELLOW: Color = Color::Rgb(235, 198, 110);
+const COLOR_ORANGE: Color = Color::Rgb(240, 152, 92);
 const COLOR_PURPLE: Color = Color::Rgb(198, 130, 230);
 const COLOR_CYAN: Color = Color::Rgb(95, 200, 210);
 
-pub fn render(f: &mut Frame, state: &AppState) {
+pub fn render(f: &mut Frame, state: &mut AppState) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -31,7 +32,6 @@ pub fn render(f: &mut Frame, state: &AppState) {
 
     render_header(f, state, outer[0]);
 
-    // Split main area if AI drawer is open
     let main_area = if state.ai_drawer_open {
         let split = Layout::default()
             .direction(Direction::Vertical)
@@ -43,46 +43,68 @@ pub fn render(f: &mut Frame, state: &AppState) {
         outer[1]
     };
 
-    let panes = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(36), Constraint::Percentage(64)])
-        .split(main_area);
+    if state.zoom_code {
+        render_code_pane(f, state, main_area);
+    } else {
+        let panes = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(36), Constraint::Percentage(64)])
+            .split(main_area);
 
-    render_map_pane(f, state, panes[0]);
-    render_code_pane(f, state, panes[1]);
+        render_map_pane(f, state, panes[0]);
+        render_code_pane(f, state, panes[1]);
+    }
+
     render_footer(f, state, outer[2]);
 
-    // Overlays / modals
-    match &state.modal {
+    // Overlays / modals (take mutable access to persisted ListState inside modal)
+    let area = f.area();
+    match &mut state.modal {
         ModalState::None => {}
         ModalState::Help => render_help_modal(f),
-        ModalState::Links { choices, selected } => {
-            render_links_modal(f, state, choices, *selected);
+        ModalState::Links {
+            choices,
+            selected,
+            list_state,
+        } => {
+            list_state.select(Some((*selected).min(choices.len().saturating_sub(1))));
+            render_links_modal(f, &state.map, choices, list_state, area);
         }
         ModalState::HerdrSend {
             terminals,
             selected_terminal,
+            list_state,
             note_input,
             loading,
             error,
         } => {
+            if !terminals.is_empty() {
+                list_state.select(Some((*selected_terminal).min(terminals.len() - 1)));
+            }
+            let sym_name = state
+                .code_view
+                .as_ref()
+                .and_then(|cv| match cv {
+                    CodeViewTarget::Item(id) | CodeViewTarget::ExternalCaller { from_item: id, .. } => {
+                        state.map.item(*id).map(|i| i.qualified_name.as_str())
+                    }
+                })
+                .unwrap_or("selection");
             render_herdr_modal(
                 f,
-                state,
+                sym_name,
                 terminals,
-                *selected_terminal,
+                list_state,
                 note_input,
                 *loading,
                 error.as_deref(),
+                area,
             );
         }
     }
 }
 
 fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
-    let reviewed = state.reviewed.len();
-    let total = state.map.stats.total_items;
-
     let ai_badge = if state.ai_clustering {
         Span::styled(
             format!(" AI({}): clustering… ", state.ai_backend_name),
@@ -95,10 +117,34 @@ fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
         )
     } else {
         Span::styled(
-            format!(" AI({}): [C] cluster  [?] ask ", state.ai_backend_name),
+            format!(" AI({}): [C] cluster [?] ask ", state.ai_backend_name),
             Style::default().fg(COLOR_MUTED),
         )
     };
+
+    // Per-category progress counters: e.g. `API 2/7 · Logic 5/20 · Tests 0/12`
+    let mut cat_progress: Vec<String> = Vec::new();
+    for cat in [
+        ImpactCategory::ApiAndTypes,
+        ImpactCategory::CoreLogic,
+        ImpactCategory::Tests,
+    ] {
+        let total = state
+            .map
+            .items
+            .iter()
+            .filter(|i| i.category == cat)
+            .count();
+        if total > 0 {
+            let done = state
+                .map
+                .items
+                .iter()
+                .filter(|i| i.category == cat && state.reviewed.contains(&i.id))
+                .count();
+            cat_progress.push(format!("{} {done}/{total}", cat.short_title()));
+        }
+    }
 
     let line1 = Line::from(vec![
         Span::styled(
@@ -110,26 +156,23 @@ fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
         ),
         Span::raw(" "),
         Span::styled(
-            truncate_str(&state.map.target.title, 60),
+            truncate_str(&state.map.target.title, 48),
             Style::default()
                 .fg(Color::White)
                 .add_modifier(Modifier::BOLD),
         ),
-        Span::raw("   "),
+        Span::raw("  "),
         Span::styled(
-            format!("+{}", state.map.stats.total_additions),
+            format!("+{}", state.map.stats.git_additions),
             Style::default().fg(COLOR_GREEN),
         ),
         Span::raw("/"),
         Span::styled(
-            format!("-{}", state.map.stats.total_deletions),
+            format!("-{}", state.map.stats.git_deletions),
             Style::default().fg(COLOR_RED),
         ),
         Span::styled(
-            format!(
-                "  │  {}/{} reviewed  │  {} files  │  ",
-                reviewed, total, state.map.stats.total_files
-            ),
+            format!("  │  {}  │  ", cat_progress.join(" · ")),
             Style::default().fg(COLOR_MUTED),
         ),
         ai_badge,
@@ -150,12 +193,40 @@ fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
         tab_spans.push(Span::raw(" "));
     }
 
-    tab_spans.push(Span::styled(" │ ", Style::default().fg(COLOR_BORDER_DIM)));
-    tab_spans.push(filter_chip("[n] Noise", !state.hide_noise));
+    tab_spans.push(Span::styled("│ ", Style::default().fg(COLOR_BORDER_DIM)));
+    tab_spans.push(filter_chip("[n]Noise", !state.hide_noise, COLOR_ACCENT));
     tab_spans.push(Span::raw(" "));
-    tab_spans.push(filter_chip("[t] Tests", !state.hide_tests));
+    tab_spans.push(filter_chip("[t]Tests", !state.hide_tests, COLOR_ACCENT));
     tab_spans.push(Span::raw(" "));
-    tab_spans.push(filter_chip("[u] Unreviewed", state.unreviewed_only));
+    tab_spans.push(filter_chip("[u]Unrev", state.unreviewed_only, COLOR_GREEN));
+    tab_spans.push(Span::raw(" "));
+    tab_spans.push(filter_chip(
+        &format!("[!]Hazards({})", state.map.stats.hazard_items),
+        state.hazards_only,
+        COLOR_ORANGE,
+    ));
+
+    if state.subgraph_focus.is_some() {
+        tab_spans.push(Span::raw(" "));
+        tab_spans.push(Span::styled(
+            " [f]SUBGRAPH ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(COLOR_PURPLE)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
+
+    if state.zoom_code {
+        tab_spans.push(Span::raw(" "));
+        tab_spans.push(Span::styled(
+            " [z]ZOOM ",
+            Style::default()
+                .fg(Color::Black)
+                .bg(COLOR_YELLOW)
+                .add_modifier(Modifier::BOLD),
+        ));
+    }
 
     if state.search_active || !state.search_query.is_empty() {
         tab_spans.push(Span::styled(" │ ", Style::default().fg(COLOR_BORDER_DIM)));
@@ -170,42 +241,62 @@ fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
         tab_spans.push(Span::styled(format!(" /{} ", state.search_query), style));
     }
 
-    let line2 = Line::from(tab_spans);
-
     let block = Block::default()
         .borders(Borders::BOTTOM)
         .border_style(Style::default().fg(COLOR_BORDER_DIM));
-    let header = Paragraph::new(vec![line1, line2]).block(block);
+    let header = Paragraph::new(vec![line1, Line::from(tab_spans)]).block(block);
     f.render_widget(header, area);
 }
 
-fn filter_chip(label: &str, active: bool) -> Span<'static> {
+fn filter_chip(label: &str, active: bool, active_color: Color) -> Span<'static> {
     if active {
-        Span::styled(
-            format!("{label}:ON"),
-            Style::default().fg(COLOR_ACCENT),
-        )
+        Span::styled(label.to_string(), Style::default().fg(active_color))
     } else {
-        Span::styled(
-            format!("{label}:OFF"),
-            Style::default().fg(COLOR_MUTED),
-        )
+        Span::styled(label.to_string(), Style::default().fg(COLOR_BORDER_DIM))
     }
 }
 
-fn render_map_pane(f: &mut Frame, state: &AppState, area: Rect) {
+fn render_map_pane(f: &mut Frame, state: &mut AppState, area: Rect) {
     let border_color = if state.focus == FocusPane::Map {
         COLOR_ACCENT
     } else {
         COLOR_BORDER_DIM
     };
 
-    let block = Block::default()
+    let chapter_banner = state.active_chapter_banner();
+
+    let outer = Block::default()
         .title(" Review Map ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(border_color));
-    let inner = block.inner(area);
-    let max_width = inner.width as usize;
+    let inner = outer.inner(area);
+    f.render_widget(outer, area);
+
+    let list_area = if let Some((title, intent)) = chapter_banner {
+        let split = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(2), Constraint::Min(3)])
+            .split(inner);
+        let banner = Paragraph::new(vec![Line::from(vec![
+            Span::styled(
+                format!("{title}: "),
+                Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(intent, Style::default().fg(Color::Rgb(205, 212, 224))),
+        ])])
+        .wrap(Wrap { trim: true })
+        .block(
+            Block::default()
+                .borders(Borders::BOTTOM)
+                .border_style(Style::default().fg(COLOR_BORDER_DIM)),
+        );
+        f.render_widget(banner, split[0]);
+        split[1]
+    } else {
+        inner
+    };
+
+    let max_width = list_area.width as usize;
 
     let list_items: Vec<ListItem> = state
         .rows
@@ -213,14 +304,14 @@ fn render_map_pane(f: &mut Frame, state: &AppState, area: Rect) {
         .map(|row| match row {
             MapRow::GroupHeader {
                 title,
-                subtitle,
-                count,
+                item_ids,
                 reviewed_count,
                 collapsed,
                 ..
             } => {
                 let arrow = if *collapsed { "▶" } else { "▼" };
-                let mut spans = vec![
+                let count = item_ids.len();
+                let spans = vec![
                     Span::styled(
                         format!("{arrow} {title}"),
                         Style::default()
@@ -232,12 +323,6 @@ fn render_map_pane(f: &mut Frame, state: &AppState, area: Rect) {
                         Style::default().fg(COLOR_MUTED),
                     ),
                 ];
-                if let Some(sub) = subtitle {
-                    spans.push(Span::styled(
-                        format!(" — {}", truncate_str(sub, 30)),
-                        Style::default().fg(COLOR_MUTED),
-                    ));
-                }
                 ListItem::new(Line::from(spans))
             }
             MapRow::Item { id } => {
@@ -255,7 +340,7 @@ fn render_map_pane(f: &mut Frame, state: &AppState, area: Rect) {
                     ChangeKind::SignatureChanged => COLOR_YELLOW,
                     ChangeKind::Modified => COLOR_ACCENT,
                     ChangeKind::Moved => COLOR_PURPLE,
-                    ChangeKind::FormattingOnly => COLOR_MUTED,
+                    ChangeKind::FormattingOnly | ChangeKind::CommentsOnly => COLOR_MUTED,
                 };
                 let badge = Span::styled(
                     format!("{:>3} ", item.change_kind.badge()),
@@ -264,25 +349,42 @@ fn render_map_pane(f: &mut Frame, state: &AppState, area: Rect) {
                         .add_modifier(Modifier::BOLD),
                 );
 
-                let risk_span = state
-                    .ai
-                    .as_ref()
-                    .and_then(|ai| ai.risk_flags.get(id))
-                    .map(|rf| match rf.severity {
-                        RiskSeverity::High => Span::styled(
-                            "!H ",
-                            Style::default()
-                                .fg(COLOR_RED)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        RiskSeverity::Medium => Span::styled(
-                            "!M ",
-                            Style::default()
-                                .fg(COLOR_YELLOW)
-                                .add_modifier(Modifier::BOLD),
-                        ),
-                        RiskSeverity::Low => Span::styled("!L ", Style::default().fg(COLOR_MUTED)),
-                    });
+                // Deterministic hazard chip or AI risk badge
+                let hazard_span = if let Some(first_h) = item.hazards.first() {
+                    let h_col = match first_h.kind {
+                        HazardKind::Unsafe | HazardKind::PanicPath => COLOR_RED,
+                        HazardKind::ErrorSwallowed
+                        | HazardKind::Concurrency
+                        | HazardKind::PersistenceIo => COLOR_ORANGE,
+                        HazardKind::LintAllow | HazardKind::DependencyChange => COLOR_YELLOW,
+                    };
+                    Some(Span::styled(
+                        "▲ ",
+                        Style::default().fg(h_col).add_modifier(Modifier::BOLD),
+                    ))
+                } else {
+                    state
+                        .ai
+                        .as_ref()
+                        .and_then(|ai| ai.risk_flags.get(id))
+                        .map(|rf| match rf.severity {
+                            RiskSeverity::High => Span::styled(
+                                "!H ",
+                                Style::default()
+                                    .fg(COLOR_RED)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            RiskSeverity::Medium => Span::styled(
+                                "!M ",
+                                Style::default()
+                                    .fg(COLOR_YELLOW)
+                                    .add_modifier(Modifier::BOLD),
+                            ),
+                            RiskSeverity::Low => {
+                                Span::styled("!L ", Style::default().fg(COLOR_MUTED))
+                            }
+                        })
+                };
 
                 let label_core = match &item.container {
                     Some(c) if !c.is_empty() => format!("{c}::{}", item.name),
@@ -298,8 +400,13 @@ fn render_map_pane(f: &mut Frame, state: &AppState, area: Rect) {
                 };
 
                 let delta = format!(" +{}/-{}", item.additions, item.deletions);
-                let reserved = 9 + if risk_span.is_some() { 3 } else { 0 } + delta.len() + suffix.len();
-                let name_budget = max_width.saturating_sub(reserved).max(10);
+                let hazard_cols = hazard_span
+                    .as_ref()
+                    .map(|s| s.content.chars().count())
+                    .unwrap_or(0);
+                let reserved =
+                    8 + hazard_cols + delta.chars().count() + suffix.chars().count();
+                let name_budget = max_width.saturating_sub(reserved).max(8);
                 let name_style = if is_rev {
                     Style::default().fg(COLOR_MUTED)
                 } else {
@@ -307,10 +414,13 @@ fn render_map_pane(f: &mut Frame, state: &AppState, area: Rect) {
                 };
 
                 let mut spans = vec![Span::raw("  "), mark, badge];
-                if let Some(rs) = risk_span {
-                    spans.push(rs);
+                if let Some(hs) = hazard_span {
+                    spans.push(hs);
                 }
-                spans.push(Span::styled(truncate_str(&label_core, name_budget), name_style));
+                spans.push(Span::styled(
+                    truncate_str(&label_core, name_budget),
+                    name_style,
+                ));
                 spans.push(Span::styled(delta, Style::default().fg(COLOR_MUTED)));
                 if !suffix.is_empty() {
                     let s_color = if !item.unchanged_callers.is_empty() {
@@ -326,19 +436,14 @@ fn render_map_pane(f: &mut Frame, state: &AppState, area: Rect) {
         })
         .collect();
 
-    let list = List::new(list_items)
-        .block(block)
-        .highlight_style(
-            Style::default()
-                .bg(Color::Rgb(36, 48, 68))
-                .add_modifier(Modifier::BOLD),
-        );
+    let list = List::new(list_items).highlight_style(
+        Style::default()
+            .bg(Color::Rgb(36, 48, 68))
+            .add_modifier(Modifier::BOLD),
+    );
 
-    let mut list_state = ListState::default();
-    if !state.rows.is_empty() {
-        list_state.select(Some(state.selected_row));
-    }
-    f.render_stateful_widget(list, area, &mut list_state);
+    // Uses persisted `state.map_list_state` so scroll position is preserved across frames!
+    f.render_stateful_widget(list, list_area, &mut state.map_list_state);
 }
 
 fn render_code_pane(f: &mut Frame, state: &AppState, area: Rect) {
@@ -376,7 +481,6 @@ fn render_code_pane(f: &mut Frame, state: &AppState, area: Rect) {
             *focus_line,
             lines,
             area,
-            border_color,
         ),
     }
 }
@@ -391,9 +495,20 @@ fn render_item_code_pane(
     let item = &state.map.items[id];
     let is_rust = item.file_path.ends_with(".rs");
 
+    let mode_tag = format!(
+        "{}{}{}",
+        if state.expand_full_symbol { " [FULL]" } else { "" },
+        if state.wrap_code { " [WRAP]" } else { "" },
+        if state.code_h_scroll > 0 && !state.wrap_code {
+            format!(" [→{}]", state.code_h_scroll)
+        } else {
+            String::new()
+        }
+    );
+
     let outer = Block::default()
         .title(format!(
-            " {} [{}] ",
+            " {} [{}]{mode_tag} ",
             item.qualified_name,
             item.kind.short_tag()
         ))
@@ -402,19 +517,7 @@ fn render_item_code_pane(
     let inner = outer.inner(area);
     f.render_widget(outer, area);
 
-    let has_risk = state
-        .ai
-        .as_ref()
-        .and_then(|ai| ai.risk_flags.get(&id))
-        .is_some();
-    let meta_height = if !item.signals.is_empty() || has_risk { 3 } else { 2 };
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(meta_height), Constraint::Min(3)])
-        .split(inner);
-
-    // Metadata + Graph bar
+    // Build dynamic metadata lines: location + graph/tests + hazards/signals + pinned signature diff
     let line_span = match item.new_line_range.or(item.old_line_range) {
         Some((s, e)) => format!(":{s}-{e}"),
         None => String::new(),
@@ -460,43 +563,97 @@ fn render_item_code_pane(
         ),
         Span::raw("  "),
         Span::styled(
-            format!("⚠ {} unchanged callers", item.unchanged_callers.len()),
+            format!("⚠ {} ext", item.unchanged_callers.len()),
             Style::default().fg(if item.unchanged_callers.is_empty() {
                 COLOR_MUTED
             } else {
                 COLOR_YELLOW
             }),
         ),
+        Span::raw("  "),
+        Span::styled(
+            format!("✓ {} tests", item.covering_tests.len()),
+            Style::default().fg(if !item.covering_tests.is_empty() {
+                COLOR_GREEN
+            } else if item.visibility.is_public() && item.category == ImpactCategory::ApiAndTypes {
+                COLOR_ORANGE
+            } else {
+                COLOR_MUTED
+            }),
+        ),
     ];
     if !state.back_stack.is_empty() {
         graph_spans.push(Span::styled(
-            format!("   [← {} back]", state.back_stack.len()),
+            format!("   [←{} back]", state.back_stack.len()),
             Style::default().fg(COLOR_MUTED),
         ));
     }
     meta_lines.push(Line::from(graph_spans));
 
-    if meta_height == 3 {
-        let mut sig_spans = Vec::new();
-        if let Some(rf) = state.ai.as_ref().and_then(|ai| ai.risk_flags.get(&id)) {
+    // Pinned old -> new signature banner when signature changed!
+    if item.change_kind == ChangeKind::SignatureChanged {
+        if let (Some(old_s), Some(new_s)) = (&item.old_signature, &item.new_signature) {
+            if old_s != new_s {
+                meta_lines.push(Line::from(vec![
+                    Span::styled("Sig: ", Style::default().fg(COLOR_YELLOW).add_modifier(Modifier::BOLD)),
+                    Span::styled(truncate_str(old_s, 48), Style::default().fg(COLOR_RED)),
+                    Span::styled("  →  ", Style::default().fg(COLOR_MUTED)),
+                    Span::styled(truncate_str(new_s, 48), Style::default().fg(COLOR_GREEN)),
+                ]));
+            }
+        }
+    }
+
+    // Static Rust hazards + AI risk + deterministic signals
+    let ai_risk = state.ai.as_ref().and_then(|ai| ai.risk_flags.get(&id));
+    if !item.hazards.is_empty() || ai_risk.is_some() || !item.signals.is_empty() {
+        let mut sig_spans: Vec<Span> = Vec::new();
+        for h in &item.hazards {
+            let col = match h.kind {
+                HazardKind::Unsafe | HazardKind::PanicPath => COLOR_RED,
+                HazardKind::ErrorSwallowed
+                | HazardKind::Concurrency
+                | HazardKind::PersistenceIo => COLOR_ORANGE,
+                HazardKind::LintAllow | HazardKind::DependencyChange => COLOR_YELLOW,
+            };
+            let loc = h.line.map(|l| format!(":L{l}")).unwrap_or_default();
+            sig_spans.push(Span::styled(
+                format!(" {} ", h.kind.badge()),
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(col)
+                    .add_modifier(Modifier::BOLD),
+            ));
+            sig_spans.push(Span::styled(
+                format!(" {}{loc}  ", h.detail),
+                Style::default().fg(col),
+            ));
+        }
+        if let Some(rf) = ai_risk {
             let col = match rf.severity {
                 RiskSeverity::High => COLOR_RED,
                 RiskSeverity::Medium => COLOR_YELLOW,
                 RiskSeverity::Low => COLOR_CYAN,
             };
             sig_spans.push(Span::styled(
-                format!("AI Risk: {} ", rf.reason),
+                format!("AI: {}  ", rf.reason),
                 Style::default().fg(col).add_modifier(Modifier::BOLD),
             ));
         }
         if !item.signals.is_empty() {
             sig_spans.push(Span::styled(
-                format!("Signals: {}", item.signals.join(" · ")),
-                Style::default().fg(COLOR_YELLOW),
+                item.signals.join(" · "),
+                Style::default().fg(COLOR_MUTED),
             ));
         }
         meta_lines.push(Line::from(sig_spans));
     }
+
+    let meta_height = (meta_lines.len() as u16) + 1;
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(meta_height), Constraint::Min(3)])
+        .split(inner);
 
     let meta_widget = Paragraph::new(meta_lines).block(
         Block::default()
@@ -505,13 +662,32 @@ fn render_item_code_pane(
     );
     f.render_widget(meta_widget, chunks[0]);
 
-    // Diff lines
+    let active_lines = if state.expand_full_symbol {
+        &item.full_diff_lines
+    } else {
+        &item.diff_lines
+    };
+
+    let h_scroll = if state.wrap_code { 0 } else { state.code_h_scroll };
     let viewport_h = chunks[1].height as usize;
-    let start = state.code_scroll.min(item.diff_lines.len());
-    let end = (start + viewport_h).min(item.diff_lines.len());
+
+    let (start, end) = if state.wrap_code {
+        // When wrapping is enabled, render from scroll offset forward and let Paragraph wrap
+        let s = state.code_scroll.min(active_lines.len());
+        let e = (s + viewport_h + 20).min(active_lines.len());
+        (s, e)
+    } else {
+        let s = state.code_scroll.min(active_lines.len());
+        let e = (s + viewport_h).min(active_lines.len());
+        (s, e)
+    };
 
     let mut rendered_lines: Vec<Line> = Vec::with_capacity(end.saturating_sub(start));
-    for dl in &item.diff_lines[start..end] {
+    for dl in &active_lines[start..end] {
+        if dl.kind == DiffLineKind::Separator {
+            rendered_lines.push(Line::from(highlight_diff_line(dl, is_rust, 0)));
+            continue;
+        }
         let old_ln = dl
             .old_line
             .map(|n| format!("{n:>4}"))
@@ -523,14 +699,17 @@ fn render_item_code_pane(
         let (gutter, gutter_color) = match dl.kind {
             DiffLineKind::Added => (" + ", COLOR_GREEN),
             DiffLineKind::Removed => (" - ", COLOR_RED),
-            DiffLineKind::Context => ("   ", COLOR_BORDER_DIM),
+            DiffLineKind::Context | DiffLineKind::Separator => ("   ", COLOR_BORDER_DIM),
         };
 
         let mut spans = vec![
-            Span::styled(format!("{old_ln} {new_ln}"), Style::default().fg(COLOR_MUTED)),
+            Span::styled(
+                format!("{old_ln} {new_ln}"),
+                Style::default().fg(COLOR_MUTED),
+            ),
             Span::styled(gutter, Style::default().fg(gutter_color)),
         ];
-        spans.extend(highlight_diff_line(dl, is_rust));
+        spans.extend(highlight_diff_line(dl, is_rust, h_scroll));
         rendered_lines.push(Line::from(spans));
     }
 
@@ -541,7 +720,11 @@ fn render_item_code_pane(
         )));
     }
 
-    f.render_widget(Paragraph::new(rendered_lines), chunks[1]);
+    let mut code_para = Paragraph::new(rendered_lines);
+    if state.wrap_code {
+        code_para = code_para.wrap(Wrap { trim: false });
+    }
+    f.render_widget(code_para, chunks[1]);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -553,7 +736,6 @@ fn render_external_caller_pane(
     focus_line: usize,
     lines: &[(usize, String)],
     area: Rect,
-    border_color: Color,
 ) {
     let origin_name = state
         .map
@@ -567,7 +749,7 @@ fn render_external_caller_pane(
             " Unchanged Blast-Radius Caller: {file_path}:{focus_line} "
         ))
         .borders(Borders::ALL)
-        .border_style(Style::default().fg(COLOR_YELLOW.max_or(border_color)));
+        .border_style(Style::default().fg(COLOR_YELLOW));
     let inner = outer.inner(area);
     f.render_widget(outer, area);
 
@@ -576,6 +758,12 @@ fn render_external_caller_pane(
         .constraints([Constraint::Length(2), Constraint::Min(3)])
         .split(inner);
 
+    let rev_label = state
+        .map
+        .target
+        .head_ref
+        .as_deref()
+        .unwrap_or("worktree");
     let banner = Paragraph::new(Line::from(vec![
         Span::styled(
             " BLAST RADIUS (UNCHANGED FILE) ",
@@ -585,7 +773,9 @@ fn render_external_caller_pane(
                 .add_modifier(Modifier::BOLD),
         ),
         Span::styled(
-            format!("  references `{origin_name}`  │  Press [ or Backspace to return"),
+            format!(
+                "  @{rev_label} references `{origin_name}`  │  [ or Backspace to return"
+            ),
             Style::default().fg(Color::White),
         ),
     ]))
@@ -596,6 +786,7 @@ fn render_external_caller_pane(
     );
     f.render_widget(banner, chunks[0]);
 
+    let h_scroll = if state.wrap_code { 0 } else { state.code_h_scroll };
     let viewport_h = chunks[1].height as usize;
     let start = state.code_scroll.min(lines.len());
     let end = (start + viewport_h).min(lines.len());
@@ -611,23 +802,18 @@ fn render_external_caller_pane(
             ),
             Span::styled(marker, Style::default().fg(COLOR_YELLOW)),
         ];
-        spans.extend(highlight_plain_code_line(text, is_rust, is_focus));
+        spans.extend(highlight_plain_code_line(text, is_rust, is_focus, h_scroll));
         rendered.push(Line::from(spans));
     }
 
-    f.render_widget(Paragraph::new(rendered), chunks[1]);
-}
-
-trait ColorExt {
-    fn max_or(self, other: Color) -> Color;
-}
-impl ColorExt for Color {
-    fn max_or(self, _other: Color) -> Color {
-        self
+    let mut para = Paragraph::new(rendered);
+    if state.wrap_code {
+        para = para.wrap(Wrap { trim: false });
     }
+    f.render_widget(para, chunks[1]);
 }
 
-fn render_ai_drawer(f: &mut Frame, state: &AppState, area: Rect) {
+fn render_ai_drawer(f: &mut Frame, state: &mut AppState, area: Rect) {
     let border_color = if state.focus == FocusPane::AiDrawer || state.ai_input_active {
         COLOR_PURPLE
     } else {
@@ -658,7 +844,7 @@ fn render_ai_drawer(f: &mut Frame, state: &AppState, area: Rect) {
     let mut lines: Vec<Line> = Vec::new();
     if state.qa_history.is_empty() {
         lines.push(Line::from(Span::styled(
-            "Ask a concise question about the selected symbol (its diff + callers/callees are sent automatically).",
+            "Ask a concise question about the selected symbol (its diff + hazards + call graph are sent automatically).",
             Style::default().fg(COLOR_MUTED),
         )));
     } else {
@@ -689,13 +875,22 @@ fn render_ai_drawer(f: &mut Frame, state: &AppState, area: Rect) {
         }
     }
 
+    let max_scroll = lines.len().saturating_sub(chunks[0].height as usize);
+    if state.qa_follow_tail {
+        state.qa_scroll = max_scroll;
+    } else {
+        state.qa_scroll = state.qa_scroll.min(max_scroll);
+    }
+
     let history_widget = Paragraph::new(lines)
         .wrap(Wrap { trim: false })
         .scroll((state.qa_scroll as u16, 0));
     f.render_widget(history_widget, chunks[0]);
 
     let prompt_style = if state.ai_input_active {
-        Style::default().fg(COLOR_YELLOW).add_modifier(Modifier::BOLD)
+        Style::default()
+            .fg(COLOR_YELLOW)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().fg(COLOR_MUTED)
     };
@@ -722,7 +917,7 @@ fn render_footer(f: &mut Frame, state: &AppState, area: Rect) {
         Span::styled(format!(" {msg}"), Style::default().fg(COLOR_CYAN))
     } else {
         Span::styled(
-            " j/k:move  Tab:pane  Space:fold  r/R:review  g:graph-jump  [/]:history  n:noise  /:search  C:AI-cluster  ?:AI-ask  H:herdr-send  F1:help  q:quit",
+            " j/k:move  h/l:pan  z:zoom  w:wrap  e:expand  o:$EDITOR  r/R:review  M:bulk  g:graph  f:subgraph  !:hazards  C:AI  ?:ask  H:hc  F1:help  q:quit",
             Style::default().fg(COLOR_MUTED),
         )
     };
@@ -731,15 +926,16 @@ fn render_footer(f: &mut Frame, state: &AppState, area: Rect) {
 
 fn render_links_modal(
     f: &mut Frame,
-    state: &AppState,
+    map: &crate::model::ReviewMap,
     choices: &[LinkChoice],
-    selected: usize,
+    list_state: &mut ListState,
+    full_area: Rect,
 ) {
-    let area = centered_rect(72, 65, f.area());
+    let area = centered_rect(74, 65, full_area);
     f.render_widget(Clear, area);
 
     let block = Block::default()
-        .title(" Graph Jump — Callers, Callees & Blast Radius (Enter to jump, Esc to close) ")
+        .title(" Graph Jump — Callers, Callees, Tests & Blast Radius (Enter: jump, Esc: close) ")
         .borders(Borders::ALL)
         .border_style(Style::default().fg(COLOR_CYAN));
 
@@ -747,7 +943,7 @@ fn render_links_modal(
         .iter()
         .map(|choice| match choice {
             LinkChoice::ChangedCaller(id) => {
-                let it = &state.map.items[*id];
+                let it = &map.items[*id];
                 ListItem::new(Line::from(vec![
                     Span::styled(" ← CALLER   ", Style::default().fg(COLOR_CYAN)),
                     Span::styled(it.qualified_name.clone(), Style::default().fg(Color::White)),
@@ -758,9 +954,20 @@ fn render_links_modal(
                 ]))
             }
             LinkChoice::ChangedCallee(id) => {
-                let it = &state.map.items[*id];
+                let it = &map.items[*id];
                 ListItem::new(Line::from(vec![
                     Span::styled(" → CALLEE   ", Style::default().fg(COLOR_ACCENT)),
+                    Span::styled(it.qualified_name.clone(), Style::default().fg(Color::White)),
+                    Span::styled(
+                        format!("  ({})", it.file_path),
+                        Style::default().fg(COLOR_MUTED),
+                    ),
+                ]))
+            }
+            LinkChoice::CoveringTest(id) => {
+                let it = &map.items[*id];
+                ListItem::new(Line::from(vec![
+                    Span::styled(" ✓ TEST     ", Style::default().fg(COLOR_GREEN)),
                     Span::styled(it.qualified_name.clone(), Style::default().fg(Color::White)),
                     Span::styled(
                         format!("  ({})", it.file_path),
@@ -792,29 +999,22 @@ fn render_links_modal(
             .bg(Color::Rgb(36, 48, 68))
             .add_modifier(Modifier::BOLD),
     );
-    let mut ls = ListState::default();
-    ls.select(Some(selected.min(choices.len().saturating_sub(1))));
-    f.render_stateful_widget(list, area, &mut ls);
+    f.render_stateful_widget(list, area, list_state);
 }
 
 #[allow(clippy::too_many_arguments)]
 fn render_herdr_modal(
     f: &mut Frame,
-    state: &AppState,
+    sym: &str,
     terminals: &[crate::tui::state::HerdrTerminal],
-    selected_terminal: usize,
+    list_state: &mut ListState,
     note_input: &str,
     loading: bool,
     error: Option<&str>,
+    full_area: Rect,
 ) {
-    let area = centered_rect(72, 60, f.area());
+    let area = centered_rect(74, 60, full_area);
     f.render_widget(Clear, area);
-
-    let sym = state
-        .current_item_id()
-        .and_then(|id| state.map.item(id))
-        .map(|i| i.qualified_name.as_str())
-        .unwrap_or("selection");
 
     let block = Block::default()
         .title(format!(
@@ -837,7 +1037,9 @@ fn render_herdr_modal(
         );
     } else if let Some(err) = error {
         f.render_widget(
-            Paragraph::new(format!("hc error: {err}")).style(Style::default().fg(COLOR_RED)),
+            Paragraph::new(format!("hc error: {err}"))
+                .wrap(Wrap { trim: false })
+                .style(Style::default().fg(COLOR_RED)),
             chunks[0],
         );
     } else if terminals.is_empty() {
@@ -860,7 +1062,7 @@ fn render_herdr_modal(
                             .fg(COLOR_CYAN)
                             .add_modifier(Modifier::BOLD),
                     ),
-                    Span::styled(format!("{:<16} ", t.name), Style::default().fg(Color::White)),
+                    Span::styled(format!("{:<20} ", t.name), Style::default().fg(Color::White)),
                     Span::styled(format!("[{}] ", t.status), Style::default().fg(COLOR_YELLOW)),
                     Span::styled(t.command.clone(), Style::default().fg(COLOR_MUTED)),
                 ]))
@@ -871,11 +1073,7 @@ fn render_herdr_modal(
                 .bg(Color::Rgb(48, 36, 68))
                 .add_modifier(Modifier::BOLD),
         );
-        let mut ls = ListState::default();
-        ls.select(Some(
-            selected_terminal.min(terminals.len().saturating_sub(1)),
-        ));
-        f.render_stateful_widget(list, chunks[0], &mut ls);
+        f.render_stateful_widget(list, chunks[0], list_state);
     }
 
     let note_widget = Paragraph::new(Line::from(vec![
@@ -896,40 +1094,47 @@ fn render_herdr_modal(
 }
 
 fn render_help_modal(f: &mut Frame) {
-    let area = centered_rect(64, 70, f.area());
+    let area = centered_rect(68, 78, f.area());
     f.render_widget(Clear, area);
 
     let help_lines = vec![
         Line::from(Span::styled(
-            "Navigation & Structure",
+            "Navigation & Views",
             Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
         )),
         Line::from("  j / k or ↑ / ↓      Move selection (Map) or scroll (Code)"),
+        Line::from("  { / }               Jump to previous / next group header"),
         Line::from("  Ctrl+d / Ctrl+u     Half-page scroll Code pane"),
         Line::from("  Tab                 Switch focus between Map and Code"),
-        Line::from("  Space / Enter       Collapse or expand group header"),
-        Line::from("  1 / 2 / 3 / 4       Group by Impact / AI Chapters / Crate / Files"),
-        Line::from("  n / t / u           Toggle Noise / Tests / Unreviewed-only"),
-        Line::from("  /                   Live search filter (Esc clears)"),
+        Line::from("  Space / Enter       Fold/unfold group header or focus Code"),
+        Line::from("  1 / 2 / 3 / 4       Group by Impact / Chapters / Crate / Files"),
+        Line::from("  n / t / u / !       Toggle Noise / Tests / Unreviewed / Hazards-only"),
+        Line::from("  /  (Esc clears)     Live search filter"),
         Line::from(""),
         Line::from(Span::styled(
-            "Graph & Review Flow",
+            "Code Reading & Graph Flow",
             Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD),
         )),
-        Line::from("  g                   Jump to Caller, Callee, or Unchanged Blast-Radius Caller"),
-        Line::from("  [ / Backspace       Navigate back in jump history"),
-        Line::from("  ]                   Navigate forward in jump history"),
-        Line::from("  r                   Toggle [✓] reviewed on current item"),
-        Line::from("  R                   Mark reviewed & jump to next unreviewed item"),
+        Line::from("  z                   Zoom Code pane to full width"),
+        Line::from("  w                   Toggle line wrap in Code pane"),
+        Line::from("  h / l               Pan Code pane horizontally"),
+        Line::from("  e                   Toggle compact hunks vs. full symbol diff"),
+        Line::from("  o                   Open focused file:line in $EDITOR"),
+        Line::from("  g                   Jump to Caller, Callee, Covering Test, or Blast-Radius"),
+        Line::from("  f                   Subgraph focus mode (symbol + direct neighbors)"),
+        Line::from("  [ / Backspace / ]   Jump history back / forward"),
+        Line::from("  r / R / M           Toggle reviewed / mark & advance / bulk-mark group"),
         Line::from(""),
         Line::from(Span::styled(
             "AI & herdr-core Integration",
-            Style::default().fg(COLOR_PURPLE).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(COLOR_PURPLE)
+                .add_modifier(Modifier::BOLD),
         )),
-        Line::from("  C                   Run AI intent clustering & 1-line risk flags"),
+        Line::from("  C                   Run AI intent chapters & code-grounded risk flags"),
         Line::from("  ?                   Toggle anchored AI Q&A drawer"),
-        Line::from("  H                   Send symbol context + note to a live `hc` agent terminal"),
-        Line::from("  q / Ctrl+c          Quit"),
+        Line::from("  H                   Send symbol anchor + note to live `hc` terminal"),
+        Line::from("  q / Ctrl+c          Quit (reviewed state persists automatically)"),
     ];
 
     let widget = Paragraph::new(help_lines)
@@ -987,9 +1192,9 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn renders_main_layout_and_modals_without_panicking() {
+    fn renders_main_layout_zoom_wrap_chapters_and_modals_without_panicking() {
         let old_src = "pub struct Foo { pub a: u32 }\npub fn bar(f: &Foo) -> u32 { f.a }\n";
-        let new_src = "pub struct Foo { pub a: u32, pub b: bool }\npub fn bar(f: &Foo) -> u32 { if f.b { f.a } else { 0 } }\n";
+        let new_src = "pub struct Foo { pub a: u32, pub b: bool }\npub fn bar(f: &Foo) -> u32 { if f.b { f.a } else { panic!(\"bad\") } }\n";
 
         let file = RawFileDiff {
             old_path: Some("crate-a/src/lib.rs".into()),
@@ -1027,35 +1232,42 @@ mod tests {
         let backend = TestBackend::new(120, 36);
         let mut terminal = Terminal::new(backend).unwrap();
 
-        // Base split layout
-        terminal.draw(|f| render(f, &app)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
 
-        // With AI drawer open
+        app.group_mode = GroupMode::Chapters;
+        app.rebuild_rows();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        app.zoom_code = true;
+        app.wrap_code = true;
+        app.expand_full_symbol = true;
+        terminal.draw(|f| render(f, &mut app)).unwrap();
+
+        app.zoom_code = false;
         app.ai_drawer_open = true;
-        terminal.draw(|f| render(f, &app)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
 
-        // With Links modal open
         app.open_links_modal();
-        terminal.draw(|f| render(f, &app)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
 
-        // With Help modal open
         app.modal = ModalState::Help;
-        terminal.draw(|f| render(f, &app)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
 
-        // With Herdr modal open
+        let mut ls = ListState::default();
+        ls.select(Some(0));
         app.modal = ModalState::HerdrSend {
             terminals: vec![crate::tui::state::HerdrTerminal {
                 id: "t1".into(),
                 name: "claude".into(),
                 command: "claude".into(),
-                status: "idle".into(),
+                status: "idle:claude-code".into(),
             }],
             selected_terminal: 0,
+            list_state: ls,
             note_input: "check lock ordering".into(),
             loading: false,
             error: None,
         };
-        terminal.draw(|f| render(f, &app)).unwrap();
+        terminal.draw(|f| render(f, &mut app)).unwrap();
     }
 }
-

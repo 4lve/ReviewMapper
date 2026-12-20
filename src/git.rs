@@ -1,10 +1,18 @@
+use std::collections::HashMap;
 use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
 use crate::model::{DiffTarget, FileStatus, RawFileDiff, RawHunk};
+
+/// Empty git tree SHA used when diffing root commits or unborn HEADs.
+const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Maximum size for reading untracked worktree files into RAM (4 MiB).
+const MAX_UNTRACKED_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Options controlling which git diff to load.
 #[derive(Debug, Clone)]
@@ -53,16 +61,124 @@ pub fn load_git_diff(opts: &GitLoadOptions) -> Result<(DiffTarget, Vec<RawFileDi
     Ok((target, files))
 }
 
+/// Reads a single file at `head_ref` (git commit, `:INDEX`, or working tree when `head_ref` is `None`).
+pub fn read_file_at_target(target: &DiffTarget, rel_path: &str) -> Option<String> {
+    match target.head_ref.as_deref() {
+        None => read_worktree_file(&target.repo_root, rel_path),
+        Some(":INDEX") => git_show_single(&target.repo_root, &format!(":{rel_path}")),
+        Some(rev) => git_show_single(&target.repo_root, &format!("{rev}:{rel_path}")),
+    }
+}
+
+/// Runs `git grep` at the target revision (`head_ref`, `--cached`, or working tree) for fast,
+/// revision-exact blast-radius lookup across `.rs` files.
+pub fn git_grep_rust_symbols(
+    target: &DiffTarget,
+    symbols: &[String],
+) -> Result<Vec<(String, usize, String)>> {
+    if symbols.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut args: Vec<String> = vec![
+        "-c".into(),
+        "core.quotePath=false".into(),
+        "grep".into(),
+        "-n".into(),
+        "-w".into(),
+        "-F".into(),
+        "-I".into(),
+        "--no-color".into(),
+    ];
+
+    for sym in symbols {
+        args.push("-e".into());
+        args.push(sym.clone());
+    }
+
+    let strip_rev_prefix = match target.head_ref.as_deref() {
+        None => false,
+        Some(":INDEX") => {
+            args.push("--cached".into());
+            false
+        }
+        Some(rev) => {
+            args.push(rev.to_string());
+            true
+        }
+    };
+
+    args.push("--".into());
+    args.push("*.rs".into());
+
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = Command::new("git")
+        .current_dir(&target.repo_root)
+        .args(&arg_refs)
+        .output()
+        .context("failed to run git grep")?;
+
+    // Exit code 1 means "no matches", which is not an error.
+    if !out.status.success() && out.status.code() != Some(1) {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("git grep failed: {}", stderr.trim());
+    }
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let mut results = Vec::new();
+    for line in stdout.lines() {
+        // Format:
+        //   when rev specified: <rev>:<path>:<line>:<text>
+        //   when working/cached: <path>:<line>:<text>
+        let rest = if strip_rev_prefix {
+            let Some((_, after_rev)) = line.split_once(':') else {
+                continue;
+            };
+            after_rev
+        } else {
+            line
+        };
+
+        let Some((path, after_path)) = rest.split_once(':') else {
+            continue;
+        };
+        let Some((line_str, text)) = after_path.split_once(':') else {
+            continue;
+        };
+        let Ok(line_no) = line_str.parse::<usize>() else {
+            continue;
+        };
+        results.push((path.to_string(), line_no, text.to_string()));
+    }
+
+    Ok(results)
+}
+
 fn resolve_repo_root(path: &Path) -> Result<PathBuf> {
     let out = run_git(path, &["rev-parse", "--show-toplevel"])?;
     Ok(PathBuf::from(out.trim()))
 }
 
+fn has_valid_head(repo: &Path) -> bool {
+    run_git(repo, &["rev-parse", "--verify", "HEAD"]).is_ok()
+}
+
 fn resolve_mode(repo: &Path, opts: &GitLoadOptions) -> Result<(ResolvedMode, String, String)> {
+    let head_exists = has_valid_head(repo);
+    let head_or_empty = if head_exists {
+        "HEAD".to_string()
+    } else {
+        EMPTY_TREE_SHA.to_string()
+    };
+
     if opts.staged {
-        let base = "HEAD".to_string();
+        if opts.target.is_some() {
+            bail!("--staged cannot be combined with a commit/range target");
+        }
         return Ok((
-            ResolvedMode::Staged { base },
+            ResolvedMode::Staged {
+                base: head_or_empty,
+            },
             "--staged".to_string(),
             "Staged changes vs HEAD".to_string(),
         ));
@@ -70,19 +186,22 @@ fn resolve_mode(repo: &Path, opts: &GitLoadOptions) -> Result<(ResolvedMode, Str
 
     if let Some(raw_target) = opts.target.as_deref() {
         let spec = raw_target.trim();
-        if spec == "working" || spec == "worktree" {
+
+        // Only treat "working"/"staged" as special keywords when not an actual git ref
+        let is_real_ref = run_git(repo, &["rev-parse", "--verify", spec]).is_ok();
+        if !is_real_ref && (spec == "working" || spec == "worktree") {
             return Ok((
                 ResolvedMode::WorkingTree {
-                    base: "HEAD".to_string(),
+                    base: head_or_empty,
                 },
                 "working".to_string(),
                 "Working tree vs HEAD".to_string(),
             ));
         }
-        if spec == "staged" {
+        if !is_real_ref && spec == "staged" {
             return Ok((
                 ResolvedMode::Staged {
-                    base: "HEAD".to_string(),
+                    base: head_or_empty,
                 },
                 "staged".to_string(),
                 "Staged changes vs HEAD".to_string(),
@@ -138,15 +257,19 @@ fn resolve_mode(repo: &Path, opts: &GitLoadOptions) -> Result<(ResolvedMode, Str
         return Ok((ResolvedMode::RootCommit { head }, spec.to_string(), subject));
     }
 
-    // Default when no target is supplied: working tree if dirty, otherwise HEAD commit.
+    // Default when no target is supplied: working tree if dirty (or unborn HEAD), otherwise HEAD commit.
     let status = run_git(repo, &["status", "--porcelain"])?;
-    if !status.trim().is_empty() {
+    if !status.trim().is_empty() || !head_exists {
         return Ok((
             ResolvedMode::WorkingTree {
-                base: "HEAD".to_string(),
+                base: head_or_empty,
             },
             "working".to_string(),
-            "Working tree vs HEAD".to_string(),
+            if head_exists {
+                "Working tree vs HEAD".to_string()
+            } else {
+                "Working tree (unborn HEAD)".to_string()
+            },
         ));
     }
 
@@ -175,10 +298,19 @@ fn resolve_mode(repo: &Path, opts: &GitLoadOptions) -> Result<(ResolvedMode, Str
 }
 
 fn load_tracked_diffs(repo: &Path, mode: &ResolvedMode) -> Result<Vec<RawFileDiff>> {
+    // Force canonical git diff formatting regardless of user ~/.gitconfig settings
     let mut args: Vec<String> = vec![
+        "-c".into(),
+        "core.quotePath=false".into(),
+        "-c".into(),
+        "diff.mnemonicPrefix=false".into(),
+        "-c".into(),
+        "diff.noprefix=false".into(),
         "diff".into(),
         "--no-color".into(),
         "--no-ext-diff".into(),
+        "--src-prefix=a/".into(),
+        "--dst-prefix=b/".into(),
         "-M".into(),
         "-U0".into(),
     ];
@@ -196,8 +328,7 @@ fn load_tracked_diffs(repo: &Path, mode: &ResolvedMode) -> Result<Vec<RawFileDif
             args.push(head.clone());
         }
         ResolvedMode::RootCommit { head } => {
-            // Empty tree hash in Git
-            args.push("4b825dc642cb6eb9a060e54bf8d69288fbee4904".into());
+            args.push(EMPTY_TREE_SHA.into());
             args.push(head.clone());
         }
     }
@@ -205,6 +336,39 @@ fn load_tracked_diffs(repo: &Path, mode: &ResolvedMode) -> Result<Vec<RawFileDif
     let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let raw_patch = run_git_lossy(repo, &arg_refs)?;
     let mut parsed = parse_unified_diff(&raw_patch);
+
+    // Collect all git blob specs we need so we can fetch them in ONE `git cat-file --batch` call!
+    let mut batch_specs: Vec<String> = Vec::new();
+    for file in &parsed {
+        if file.is_binary {
+            continue;
+        }
+        if let Some(old_p) = &file.old_path {
+            match mode {
+                ResolvedMode::WorkingTree { base }
+                | ResolvedMode::Staged { base }
+                | ResolvedMode::Range { base, .. }
+                    if base != EMPTY_TREE_SHA =>
+                {
+                    batch_specs.push(format!("{base}:{old_p}"));
+                }
+                _ => {}
+            }
+        }
+        if let Some(new_p) = &file.new_path {
+            match mode {
+                ResolvedMode::WorkingTree { .. } => {}
+                ResolvedMode::Staged { .. } => {
+                    batch_specs.push(format!(":{new_p}"));
+                }
+                ResolvedMode::Range { head, .. } | ResolvedMode::RootCommit { head } => {
+                    batch_specs.push(format!("{head}:{new_p}"));
+                }
+            }
+        }
+    }
+
+    let blobs = git_cat_file_batch(repo, &batch_specs).unwrap_or_default();
 
     for file in &mut parsed {
         if file.is_binary {
@@ -214,16 +378,49 @@ fn load_tracked_diffs(repo: &Path, mode: &ResolvedMode) -> Result<Vec<RawFileDif
             file.old_content = match mode {
                 ResolvedMode::WorkingTree { base }
                 | ResolvedMode::Staged { base }
-                | ResolvedMode::Range { base, .. } => git_show_file(repo, base, old_p),
-                ResolvedMode::RootCommit { .. } => None,
+                | ResolvedMode::Range { base, .. }
+                    if base != EMPTY_TREE_SHA =>
+                {
+                    let spec = format!("{base}:{old_p}");
+                    match blobs.get(&spec) {
+                        Some(BlobResult::Text(s)) => Some(s.clone()),
+                        Some(BlobResult::Binary) => {
+                            file.is_binary = true;
+                            None
+                        }
+                        None => None,
+                    }
+                }
+                _ => None,
             };
+        }
+        if file.is_binary {
+            continue;
         }
         if let Some(new_p) = &file.new_path {
             file.new_content = match mode {
                 ResolvedMode::WorkingTree { .. } => read_worktree_file(repo, new_p),
-                ResolvedMode::Staged { .. } => git_show_index_file(repo, new_p),
+                ResolvedMode::Staged { .. } => {
+                    let spec = format!(":{new_p}");
+                    match blobs.get(&spec) {
+                        Some(BlobResult::Text(s)) => Some(s.clone()),
+                        Some(BlobResult::Binary) => {
+                            file.is_binary = true;
+                            None
+                        }
+                        None => None,
+                    }
+                }
                 ResolvedMode::Range { head, .. } | ResolvedMode::RootCommit { head } => {
-                    git_show_file(repo, head, new_p)
+                    let spec = format!("{head}:{new_p}");
+                    match blobs.get(&spec) {
+                        Some(BlobResult::Text(s)) => Some(s.clone()),
+                        Some(BlobResult::Binary) => {
+                            file.is_binary = true;
+                            None
+                        }
+                        None => None,
+                    }
                 }
             };
         }
@@ -232,14 +429,119 @@ fn load_tracked_diffs(repo: &Path, mode: &ResolvedMode) -> Result<Vec<RawFileDif
     Ok(parsed)
 }
 
+enum BlobResult {
+    Text(String),
+    Binary,
+}
+
+/// Loads all requested `<rev>:<path>` blobs in a single `git cat-file --batch` subprocess.
+fn git_cat_file_batch(repo: &Path, specs: &[String]) -> Result<HashMap<String, BlobResult>> {
+    if specs.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut child = Command::new("git")
+        .current_dir(repo)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("failed to spawn `git cat-file --batch`")?;
+
+    let mut stdin_buf = String::with_capacity(specs.len() * 64);
+    for s in specs {
+        stdin_buf.push_str(s);
+        stdin_buf.push('\n');
+    }
+
+    // Write stdin on a background thread to guarantee zero pipe deadlocks on huge PRs
+    let mut stdin = child.stdin.take().context("missing stdin")?;
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(stdin_buf.as_bytes());
+    });
+
+    let stdout = child.stdout.take().context("missing stdout")?;
+    let mut reader = BufReader::new(stdout);
+    let mut map = HashMap::with_capacity(specs.len());
+
+    for spec in specs {
+        let mut header = String::new();
+        if reader.read_line(&mut header)? == 0 {
+            break;
+        }
+        let trimmed = header.trim_end_matches(&['\n', '\r'][..]);
+        if trimmed.ends_with(" missing") || trimmed.ends_with(" ambiguous") {
+            continue;
+        }
+        // Format: `<oid> <type> <size>`
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let Ok(size) = parts[2].parse::<usize>() else {
+            continue;
+        };
+
+        let mut buf = vec![0u8; size];
+        reader.read_exact(&mut buf)?;
+        // Consume trailing newline after blob payload
+        let mut nl = [0u8; 1];
+        let _ = reader.read_exact(&mut nl);
+
+        if buf.contains(&0) {
+            map.insert(spec.clone(), BlobResult::Binary);
+        } else {
+            match String::from_utf8(buf) {
+                Ok(text) => {
+                    map.insert(spec.clone(), BlobResult::Text(text));
+                }
+                Err(_) => {
+                    map.insert(spec.clone(), BlobResult::Binary);
+                }
+            }
+        }
+    }
+
+    let _ = writer.join();
+    let _ = child.wait();
+    Ok(map)
+}
+
 fn load_untracked_files(repo: &Path) -> Result<Vec<RawFileDiff>> {
-    let out = run_git(repo, &["ls-files", "--others", "--exclude-standard"])?;
+    let out = Command::new("git")
+        .current_dir(repo)
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "--others",
+            "--exclude-standard",
+            "-z",
+        ])
+        .output()
+        .context("failed to list untracked files")?;
+    if !out.status.success() {
+        return Ok(Vec::new());
+    }
+
     let mut files = Vec::new();
-    for rel in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
+    for raw in out.stdout.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let Ok(rel) = std::str::from_utf8(raw) else {
+            continue;
+        };
         let Some(content) = read_worktree_file(repo, rel) else {
             continue;
         };
-        let line_count = content.lines().count().max(1);
+        let line_count = content.lines().count();
+        let added_lines = if line_count == 0 {
+            Vec::new()
+        } else {
+            (1..=line_count).collect()
+        };
         files.push(RawFileDiff {
             old_path: None,
             new_path: Some(rel.to_string()),
@@ -250,9 +552,9 @@ fn load_untracked_files(repo: &Path) -> Result<Vec<RawFileDiff>> {
             hunks: vec![RawHunk {
                 old_start: 0,
                 old_count: 0,
-                new_start: 1,
+                new_start: if line_count > 0 { 1 } else { 0 },
                 new_count: line_count,
-                added_lines: (1..=line_count).collect(),
+                added_lines,
                 removed_lines: Vec::new(),
             }],
         });
@@ -261,31 +563,22 @@ fn load_untracked_files(repo: &Path) -> Result<Vec<RawFileDiff>> {
 }
 
 fn read_worktree_file(repo: &Path, rel: &str) -> Option<String> {
-    let bytes = fs::read(repo.join(rel)).ok()?;
+    let path = repo.join(rel);
+    let meta = fs::metadata(&path).ok()?;
+    if !meta.is_file() || meta.len() > MAX_UNTRACKED_BYTES {
+        return None;
+    }
+    let bytes = fs::read(&path).ok()?;
     if bytes.contains(&0) {
         return None;
     }
     String::from_utf8(bytes).ok()
 }
 
-fn git_show_file(repo: &Path, rev: &str, rel: &str) -> Option<String> {
-    let spec = format!("{rev}:{rel}");
+fn git_show_single(repo: &Path, spec: &str) -> Option<String> {
     let out = Command::new("git")
         .current_dir(repo)
-        .args(["show", &spec])
-        .output()
-        .ok()?;
-    if !out.status.success() || out.stdout.contains(&0) {
-        return None;
-    }
-    String::from_utf8(out.stdout).ok()
-}
-
-fn git_show_index_file(repo: &Path, rel: &str) -> Option<String> {
-    let spec = format!(":{rel}");
-    let out = Command::new("git")
-        .current_dir(repo)
-        .args(["show", &spec])
+        .args(["show", spec])
         .output()
         .ok()?;
     if !out.status.success() || out.stdout.contains(&0) {
@@ -320,14 +613,52 @@ fn run_git_lossy(repo: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
-/// Parses `git diff -M -U0` output into `RawFileDiff` entries with exact added/removed line numbers.
+/// Parses `git diff -M -U0` output into `RawFileDiff` entries.
+/// Tracks exact remaining old/new lines inside each hunk so content lines starting with
+/// `-- `, `++ `, `---`, or `diff --git` NEVER get mistaken for file headers!
 fn parse_unified_diff(patch: &str) -> Vec<RawFileDiff> {
     let mut files = Vec::new();
     let mut current: Option<RawFileDiff> = None;
     let mut cur_old_line: usize = 0;
     let mut cur_new_line: usize = 0;
+    let mut rem_old: usize = 0;
+    let mut rem_new: usize = 0;
 
     for line in patch.lines() {
+        // While inside an active hunk body, consume lines strictly by hunk counts
+        if rem_old > 0 || rem_new > 0 {
+            if let Some(file) = current.as_mut() {
+                if let Some(hunk) = file.hunks.last_mut() {
+                    if line.starts_with('\\') {
+                        // `\ No newline at end of file` metadata line does not decrement counts
+                        continue;
+                    }
+                    if line.starts_with('+') && rem_new > 0 {
+                        hunk.added_lines.push(cur_new_line);
+                        cur_new_line += 1;
+                        rem_new -= 1;
+                        continue;
+                    }
+                    if line.starts_with('-') && rem_old > 0 {
+                        hunk.removed_lines.push(cur_old_line);
+                        cur_old_line += 1;
+                        rem_old -= 1;
+                        continue;
+                    }
+                    if line.starts_with(' ') && rem_old > 0 && rem_new > 0 {
+                        cur_old_line += 1;
+                        cur_new_line += 1;
+                        rem_old -= 1;
+                        rem_new -= 1;
+                        continue;
+                    }
+                }
+            }
+            // Fallback reset if malformed patch ended early
+            rem_old = 0;
+            rem_new = 0;
+        }
+
         if let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some(f) = current.take() {
                 files.push(f);
@@ -348,6 +679,29 @@ fn parse_unified_diff(patch: &str) -> Vec<RawFileDiff> {
         let Some(file) = current.as_mut() else {
             continue;
         };
+
+        if line.starts_with("@@ ") {
+            if let Some((old_start, old_count, new_start, new_count)) = parse_hunk_header(line) {
+                cur_old_line = old_start;
+                cur_new_line = new_start;
+                rem_old = old_count;
+                rem_new = new_count;
+                file.hunks.push(RawHunk {
+                    old_start,
+                    old_count,
+                    new_start,
+                    new_count,
+                    added_lines: Vec::new(),
+                    removed_lines: Vec::new(),
+                });
+            }
+            continue;
+        }
+
+        // Only parse file headers BEFORE the first hunk of this file
+        if !file.hunks.is_empty() {
+            continue;
+        }
 
         if line.starts_with("new file mode ") {
             file.status = FileStatus::Added;
@@ -377,30 +731,6 @@ fn parse_unified_diff(patch: &str) -> Vec<RawFileDiff> {
             } else {
                 file.new_path = Some(strip_git_prefix(path, "b/"));
             }
-        } else if line.starts_with("@@ ") {
-            if let Some((old_start, old_count, new_start, new_count)) = parse_hunk_header(line) {
-                cur_old_line = old_start;
-                cur_new_line = new_start;
-                file.hunks.push(RawHunk {
-                    old_start,
-                    old_count,
-                    new_start,
-                    new_count,
-                    added_lines: Vec::new(),
-                    removed_lines: Vec::new(),
-                });
-            }
-        } else if let Some(hunk) = file.hunks.last_mut() {
-            if line.starts_with('+') && !line.starts_with("+++") {
-                hunk.added_lines.push(cur_new_line);
-                cur_new_line += 1;
-            } else if line.starts_with('-') && !line.starts_with("---") {
-                hunk.removed_lines.push(cur_old_line);
-                cur_old_line += 1;
-            } else if line.starts_with(' ') {
-                cur_old_line += 1;
-                cur_new_line += 1;
-            }
         }
     }
 
@@ -413,6 +743,11 @@ fn parse_unified_diff(patch: &str) -> Vec<RawFileDiff> {
 
 fn parse_diff_git_header(rest: &str) -> (String, String) {
     if let Some(idx) = rest.find(" b/") {
+        let a = strip_git_prefix(&rest[..idx], "a/");
+        let b = strip_git_prefix(&rest[idx + 1..], "b/");
+        return (a, b);
+    }
+    if let Some(idx) = rest.find(" \"b/") {
         let a = strip_git_prefix(&rest[..idx], "a/");
         let b = strip_git_prefix(&rest[idx + 1..], "b/");
         return (a, b);
@@ -437,19 +772,65 @@ fn strip_git_prefix(raw: &str, prefix: &str) -> String {
         .to_string()
 }
 
+/// Decodes Git's C-style quoted path escapes including octal UTF-8 sequences (`\303\251`).
 fn unquote_git_path(s: &str) -> String {
     let s = s.trim();
-    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-        s[1..s.len() - 1]
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
-    } else {
-        s.to_string()
+    if !(s.starts_with('"') && s.ends_with('"') && s.len() >= 2) {
+        return s.to_string();
     }
+    let inner = &s.as_bytes()[1..s.len() - 1];
+    let mut out: Vec<u8> = Vec::with_capacity(inner.len());
+    let mut i = 0;
+    while i < inner.len() {
+        if inner[i] == b'\\' && i + 1 < inner.len() {
+            match inner[i + 1] {
+                b'"' => {
+                    out.push(b'"');
+                    i += 2;
+                }
+                b'\\' => {
+                    out.push(b'\\');
+                    i += 2;
+                }
+                b't' => {
+                    out.push(b'\t');
+                    i += 2;
+                }
+                b'n' => {
+                    out.push(b'\n');
+                    i += 2;
+                }
+                b'r' => {
+                    out.push(b'\r');
+                    i += 2;
+                }
+                b'0'..=b'7' if i + 3 < inner.len() => {
+                    let oct = &inner[i + 1..i + 4];
+                    if oct.iter().all(|b| (b'0'..=b'7').contains(b)) {
+                        let val = ((oct[0] - b'0') << 6)
+                            | ((oct[1] - b'0') << 3)
+                            | (oct[2] - b'0');
+                        out.push(val);
+                        i += 4;
+                    } else {
+                        out.push(inner[i + 1]);
+                        i += 2;
+                    }
+                }
+                other => {
+                    out.push(other);
+                    i += 2;
+                }
+            }
+        } else {
+            out.push(inner[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn parse_hunk_header(line: &str) -> Option<(usize, usize, usize, usize)> {
-    // @@ -old_start[,old_count] +new_start[,new_count] @@ ...
     let rest = line.strip_prefix("@@ ")?;
     let end = rest.find(" @@")?;
     let header = &rest[..end];
@@ -486,22 +867,32 @@ mod tests {
     }
 
     #[test]
-    fn parses_simple_patch() {
+    fn hunk_lines_starting_with_dashes_or_pluses_do_not_corrupt_paths() {
         let patch = "\
-diff --git a/src/lib.rs b/src/lib.rs
-index 1111111..2222222 100644
---- a/src/lib.rs
-+++ b/src/lib.rs
-@@ -3,1 +3,2 @@ fn alpha()
--    old();
-+    new_one();
-+    new_two();
+diff --git a/notes.sql b/notes.sql
+index 3f6e631..67ff466 100644
+--- a/notes.sql
++++ b/notes.sql
+@@ -2 +1,0 @@ intro
+--- removed sql comment
+@@ -4 +2,0 @@ keep
+----
+@@ -5,0 +4 @@ last
++++ added pluses
 ";
         let files = parse_unified_diff(patch);
         assert_eq!(files.len(), 1);
-        assert_eq!(files[0].display_path(), "src/lib.rs");
-        assert_eq!(files[0].hunks.len(), 1);
-        assert_eq!(files[0].hunks[0].removed_lines, vec![3]);
-        assert_eq!(files[0].hunks[0].added_lines, vec![3, 4]);
+        assert_eq!(files[0].old_path.as_deref(), Some("notes.sql"));
+        assert_eq!(files[0].new_path.as_deref(), Some("notes.sql"));
+        assert_eq!(files[0].status, FileStatus::Modified);
+        assert_eq!(files[0].hunks.len(), 3);
+        assert_eq!(files[0].hunks[0].removed_lines, vec![2]);
+        assert_eq!(files[0].hunks[1].removed_lines, vec![4]);
+        assert_eq!(files[0].hunks[2].added_lines, vec![4]);
+    }
+
+    #[test]
+    fn decodes_octal_utf8_git_paths() {
+        assert_eq!(unquote_git_path("\"src/caf\\303\\251.rs\""), "src/café.rs");
     }
 }

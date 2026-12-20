@@ -1,5 +1,7 @@
-use std::io::Write;
+use std::io::{Read, Write};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -9,6 +11,8 @@ use crate::ai::{
     parse_enrichment_json,
 };
 use crate::model::{AiEnrichment, ItemId, ReviewMap};
+
+const AI_CLI_TIMEOUT: Duration = Duration::from_secs(90);
 
 pub fn binary_exists(name: &str) -> bool {
     Command::new("which")
@@ -20,7 +24,7 @@ pub fn binary_exists(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Integration with Antigravity CLI (`agy -p --output-format json --json-schema ...`).
+/// Integration with Antigravity CLI (`agy -p --sandbox --mode plan --output-format json --json-schema ...`).
 pub struct AgyBackend;
 
 impl AgyBackend {
@@ -40,6 +44,11 @@ impl AiBackend for AgyBackend {
             "agy",
             &[
                 "-p",
+                "--sandbox",
+                "--mode",
+                "plan",
+                "--print-timeout",
+                "90s",
                 "--output-format",
                 "json",
                 "--json-schema",
@@ -47,6 +56,7 @@ impl AiBackend for AgyBackend {
                 "--disable-slash-commands",
             ],
             &prompt,
+            AI_CLI_TIMEOUT,
         )?;
         let json_payload = extract_structured_json(&stdout)?;
         parse_enrichment_json("agy", &json_payload, map.items.len())
@@ -56,8 +66,19 @@ impl AiBackend for AgyBackend {
         let prompt = build_anchored_qa_prompt(map, item_id, question);
         let stdout = run_cli_with_stdin(
             "agy",
-            &["-p", "--output-format", "text", "--disable-slash-commands"],
+            &[
+                "-p",
+                "--sandbox",
+                "--mode",
+                "plan",
+                "--print-timeout",
+                "90s",
+                "--output-format",
+                "text",
+                "--disable-slash-commands",
+            ],
             &prompt,
+            AI_CLI_TIMEOUT,
         )?;
         Ok(stdout.trim().to_string())
     }
@@ -90,8 +111,10 @@ impl AiBackend for ClaudeBackend {
                 "--no-session-persistence",
                 "--tools",
                 "",
+                "--strict-mcp-config",
             ],
             &prompt,
+            AI_CLI_TIMEOUT,
         )?;
         let json_payload = extract_structured_json(&stdout)?;
         parse_enrichment_json("claude", &json_payload, map.items.len())
@@ -108,14 +131,20 @@ impl AiBackend for ClaudeBackend {
                 "--no-session-persistence",
                 "--tools",
                 "",
+                "--strict-mcp-config",
             ],
             &prompt,
+            AI_CLI_TIMEOUT,
         )?;
         Ok(stdout.trim().to_string())
     }
 }
 
-fn run_cli_with_stdin(bin: &str, args: &[&str], stdin_data: &str) -> Result<String> {
+/// Runs a CLI binary safely:
+/// - Writes `stdin` on a dedicated thread (prevents >64KB pipe deadlocks and avoids masking stderr on EPIPE)
+/// - Reads `stdout` and `stderr` concurrently
+/// - Enforces a hard timeout and kills the child process if it hangs!
+fn run_cli_with_stdin(bin: &str, args: &[&str], stdin_data: &str, timeout: Duration) -> Result<String> {
     let mut child = Command::new(bin)
         .args(args)
         .stdin(Stdio::piped())
@@ -124,35 +153,87 @@ fn run_cli_with_stdin(bin: &str, args: &[&str], stdin_data: &str) -> Result<Stri
         .spawn()
         .with_context(|| format!("failed to launch `{bin}`"))?;
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(stdin_data.as_bytes())
-            .with_context(|| format!("failed to write prompt to `{bin}` stdin"))?;
+    let stdin_bytes = stdin_data.as_bytes().to_vec();
+    let writer_handle = child.stdin.take().map(|mut stdin| {
+        thread::spawn(move || {
+            let _ = stdin.write_all(&stdin_bytes);
+        })
+    });
+
+    let stdout_handle = child.stdout.take().map(|mut out| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = out.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let stderr_handle = child.stderr.take().map(|mut err| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = err.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let start = Instant::now();
+    let status = loop {
+        match child.try_wait()? {
+            Some(st) => break st,
+            None => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!("`{bin}` timed out after {}s", timeout.as_secs());
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+    };
+
+    if let Some(h) = writer_handle {
+        let _ = h.join();
     }
+    let stdout_bytes = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr_bytes = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
 
-    let output = child
-        .wait_with_output()
-        .with_context(|| format!("failed waiting for `{bin}`"))?;
+    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
+    if !status.success() {
         let detail = if !stderr.trim().is_empty() {
             stderr.trim()
         } else {
             stdout.trim()
         };
-        bail!("`{bin}` exited with {}: {}", output.status, detail);
+        bail!("`{bin}` exited with {}: {}", status, detail);
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(stdout)
 }
 
-/// Unwraps CLI JSON envelopes (such as Claude's `{"structured_output": ...}` or `{"result": "..."}`
-/// or raw JSON / markdown-fenced JSON) into the inner cluster JSON object string.
+/// Unwraps CLI JSON envelopes (Claude's `{"structured_output": ...}`, `{"result": ...}`, or raw JSON)
+/// while explicitly rejecting error envelopes (`"is_error": true` or `"error": ...`).
 pub fn extract_structured_json(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        if val.get("is_error").and_then(Value::as_bool) == Some(true) {
+            let msg = val
+                .get("result")
+                .or_else(|| val.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or("AI CLI returned is_error=true");
+            bail!("{msg}");
+        }
+        if let Some(err) = val.get("error") {
+            if !err.is_null() {
+                bail!("AI CLI error: {err}");
+            }
+        }
         if val.get("chapters").is_some() {
             return Ok(trimmed.to_string());
         }
@@ -161,7 +242,7 @@ pub fn extract_structured_json(raw: &str) -> Result<String> {
                 return Ok(so.to_string());
             }
             if let Some(s) = so.as_str() {
-                return extract_from_text_blob(s);
+                return extract_balanced_json_object(s);
             }
         }
         for key in ["result", "response", "text", "output", "content"] {
@@ -170,28 +251,65 @@ pub fn extract_structured_json(raw: &str) -> Result<String> {
                     return Ok(inner.to_string());
                 }
                 if let Some(s) = inner.as_str() {
-                    if let Ok(extracted) = extract_from_text_blob(s) {
+                    if let Ok(extracted) = extract_balanced_json_object(s) {
                         return Ok(extracted);
                     }
                 }
             }
         }
+        bail!("AI JSON envelope did not contain `chapters` or `structured_output`");
     }
 
-    extract_from_text_blob(trimmed)
+    extract_balanced_json_object(trimmed)
 }
 
-fn extract_from_text_blob(text: &str) -> Result<String> {
-    let start = text
-        .find('{')
-        .context("AI response did not contain a JSON object")?;
-    let end = text
-        .rfind('}')
-        .context("AI response did not contain a closing JSON brace")?;
-    if end < start {
-        bail!("malformed JSON braces in AI response");
+/// Finds a balanced top-level JSON object containing `"chapters"` inside a text/markdown blob
+/// (avoids breaking if prose outside the JSON contains braces).
+fn extract_balanced_json_object(text: &str) -> Result<String> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let start = i;
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut escape = false;
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_str {
+                    if escape {
+                        escape = false;
+                    } else if b == b'\\' {
+                        escape = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                let candidate = &text[start..=j];
+                                if let Ok(v) = serde_json::from_str::<Value>(candidate) {
+                                    if v.get("chapters").is_some() {
+                                        return Ok(candidate.to_string());
+                                    }
+                                }
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
     }
-    Ok(text[start..=end].to_string())
+    bail!("AI response did not contain a valid JSON object with `chapters`")
 }
 
 #[cfg(test)]
@@ -209,11 +327,20 @@ mod tests {
     }
 
     #[test]
-    fn unwraps_fenced_result_string() {
-        let raw = r#"{"result":"```json\n{\"chapters\":[{\"title\":\"API\",\"intent\":\"Types\",\"item_ids\":[2]}],\"risk_flags\":[{\"item_id\":2,\"severity\":\"high\",\"reason\":\"breaking field\"}]}\n```"}"#;
+    fn unwraps_fenced_result_string_and_dedups_ids() {
+        let raw = r#"{"result":"Here is {note}:\n```json\n{\"chapters\":[{\"title\":\"API\",\"intent\":\"Types\",\"item_ids\":[2,2]},{\"title\":\"Dup\",\"intent\":\"Extra\",\"item_ids\":[2,1]}],\"risk_flags\":[{\"item_id\":2,\"severity\":\"high\",\"reason\":\"breaking field\"}]}\n```"}"#;
         let inner = extract_structured_json(raw).unwrap();
         let enriched = parse_enrichment_json("agy", &inner, 5).unwrap();
-        assert_eq!(enriched.chapters.len(), 1);
+        assert_eq!(enriched.chapters.len(), 2);
+        assert_eq!(enriched.chapters[0].item_ids, vec![2]);
+        assert_eq!(enriched.chapters[1].item_ids, vec![1]);
         assert_eq!(enriched.risk_flags.len(), 1);
+    }
+
+    #[test]
+    fn rejects_error_envelopes_loudly() {
+        let raw = r#"{"type":"result","is_error":true,"result":"rate limited"}"#;
+        let err = extract_structured_json(raw).unwrap_err();
+        assert!(format!("{err}").contains("rate limited"));
     }
 }

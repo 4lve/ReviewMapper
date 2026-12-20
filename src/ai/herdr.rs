@@ -13,16 +13,26 @@ pub fn list_terminals() -> Result<Vec<HerdrTerminal>> {
         .output()
         .context("failed to run `hc ls --json` — is herdr-core (`hc`) installed?")?;
 
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
     if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("`hc ls --json` failed: {}", stderr.trim());
+        let msg = extract_hc_error(&stderr)
+            .or_else(|| extract_hc_error(&stdout))
+            .unwrap_or_else(|| {
+                if !stderr.trim().is_empty() {
+                    stderr.trim().to_string()
+                } else {
+                    stdout.trim().to_string()
+                }
+            });
+        bail!("`hc ls --json` failed: {msg}");
     }
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
     parse_hc_ls_json(&stdout)
 }
 
-/// Sends a symbol-anchored note / prompt directly into a live `hc` agent terminal.
+/// Sends a concise, single-message symbol-anchored note directly into a live `hc` agent terminal.
 pub fn send_symbol_context(
     terminal_id: &str,
     map: &ReviewMap,
@@ -37,50 +47,83 @@ pub fn send_symbol_context(
         Some((s, e)) => format!(":{s}-{e}"),
         None => String::new(),
     };
+    let abs_path = map.target.repo_root.join(&item.file_path);
 
-    let mut payload = format!(
-        "[review-mapper] {}{} ({}) [{}]\n",
-        item.file_path,
-        line_span,
-        item.qualified_name,
-        item.change_kind.badge()
-    );
-    if !user_note.trim().is_empty() {
-        payload.push_str(&format!("Note: {}\n", user_note.trim()));
+    // Keep the message compact and single-paragraph-friendly so terminal TUIs don't submit early
+    // on embedded newlines, while still giving exact path, line span, symbol, and key changed lines.
+    let note = if user_note.trim().is_empty() {
+        "Please inspect this change and check for subtle bugs or broken invariants."
     } else {
-        payload.push_str("Please inspect this change and explain any subtle risks or invariants.\n");
-    }
+        user_note.trim()
+    };
 
-    // Include a tight diff snippet (up to 40 lines) so the agent has immediate anchor context
-    payload.push_str("```diff\n");
-    for dl in item.diff_lines.iter().take(40) {
-        let p = match dl.kind {
-            DiffLineKind::Added => '+',
-            DiffLineKind::Removed => '-',
-            DiffLineKind::Context => ' ',
-        };
-        payload.push(p);
-        payload.push_str(&dl.text);
-        payload.push('\n');
-    }
-    if item.diff_lines.len() > 40 {
-        payload.push_str("... (truncated)\n");
-    }
-    payload.push_str("```");
+    let changed_summary: Vec<String> = item
+        .diff_lines
+        .iter()
+        .filter(|dl| matches!(dl.kind, DiffLineKind::Added | DiffLineKind::Removed))
+        .take(6)
+        .map(|dl| {
+            let p = if dl.kind == DiffLineKind::Added { '+' } else { '-' };
+            let t: String = dl.text.trim().chars().take(70).collect();
+            format!("{p}{t}")
+        })
+        .collect();
+
+    let payload = if changed_summary.is_empty() {
+        format!(
+            "[review-mapper] {}{} ({}, {}) — {}",
+            abs_path.display(),
+            line_span,
+            item.qualified_name,
+            item.change_kind.badge(),
+            note
+        )
+    } else {
+        format!(
+            "[review-mapper] {}{} ({}, {}) — {} | Key diff: {}",
+            abs_path.display(),
+            line_span,
+            item.qualified_name,
+            item.change_kind.badge(),
+            note,
+            changed_summary.join(" ; ")
+        )
+    };
 
     let out = Command::new("hc")
-        .args(["send", terminal_id, &payload])
+        .args(["send", "--", terminal_id, &payload])
         .output()
         .context("failed to execute `hc send`")?;
 
     if !out.status.success() {
+        let stdout = String::from_utf8_lossy(&out.stdout);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("`hc send` failed: {}", stderr.trim());
+        let msg = extract_hc_error(&stderr)
+            .or_else(|| extract_hc_error(&stdout))
+            .unwrap_or_else(|| {
+                if !stderr.trim().is_empty() {
+                    stderr.trim().to_string()
+                } else {
+                    stdout.trim().to_string()
+                }
+            });
+        bail!("`hc send` failed: {msg}");
     }
 
     Ok(())
 }
 
+fn extract_hc_error(raw: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(raw.trim()).ok()?;
+    let err = val.get("error")?;
+    if let Some(msg) = err.get("message").and_then(Value::as_str) {
+        return Some(msg.to_string());
+    }
+    err.as_str().map(str::to_string)
+}
+
+/// Parses `hc ls --json` output (handling real `herdr-core` fields: `address`, nested `status.state`,
+/// `argv` array, `foreground.name`, `machine` prefix, and structured `{"error": ...}` envelopes).
 pub fn parse_hc_ls_json(raw: &str) -> Result<Vec<HerdrTerminal>> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -89,6 +132,10 @@ pub fn parse_hc_ls_json(raw: &str) -> Result<Vec<HerdrTerminal>> {
 
     let val: Value = serde_json::from_str(trimmed)
         .context("failed to parse JSON output from `hc ls --json`")?;
+
+    if let Some(msg) = extract_hc_error(trimmed) {
+        bail!("{msg}");
+    }
 
     let arr = if let Some(a) = val.as_array() {
         a.as_slice()
@@ -102,12 +149,16 @@ pub fn parse_hc_ls_json(raw: &str) -> Result<Vec<HerdrTerminal>> {
 
     let mut terminals = Vec::new();
     for entry in arr {
-        let id = pick_str(entry, &["id", "address", "addr", "handle"])
+        let base_id = pick_str(entry, &["address", "id", "addr", "handle"])
             .unwrap_or_else(|| "?".to_string());
+        let id = match entry.get("machine").and_then(Value::as_str) {
+            Some(m) if !m.is_empty() && !base_id.contains('/') => format!("{m}/{base_id}"),
+            _ => base_id,
+        };
         let name = pick_str(entry, &["name", "title", "label"]).unwrap_or_else(|| id.clone());
-        let command = pick_str(entry, &["command", "cmd", "program", "template"])
-            .unwrap_or_default();
-        let status = pick_str(entry, &["status", "state"]).unwrap_or_else(|| "live".to_string());
+        let command = extract_command(entry);
+        let status = extract_status(entry);
+
         terminals.push(HerdrTerminal {
             id,
             name,
@@ -119,6 +170,38 @@ pub fn parse_hc_ls_json(raw: &str) -> Result<Vec<HerdrTerminal>> {
     Ok(terminals)
 }
 
+fn extract_status(entry: &Value) -> String {
+    if let Some(status_obj) = entry.get("status").and_then(Value::as_object) {
+        let st = status_obj
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("live");
+        if let Some(app) = status_obj.get("app").and_then(Value::as_str) {
+            return format!("{st}:{app}");
+        }
+        return st.to_string();
+    }
+    pick_str(entry, &["status", "state"]).unwrap_or_else(|| "live".to_string())
+}
+
+fn extract_command(entry: &Value) -> String {
+    if let Some(fg_name) = entry
+        .get("foreground")
+        .and_then(|fg| fg.get("name"))
+        .and_then(Value::as_str)
+    {
+        if !fg_name.is_empty() {
+            return fg_name.to_string();
+        }
+    }
+    if let Some(argv) = entry.get("argv").and_then(Value::as_array) {
+        if let Some(first) = argv.first().and_then(Value::as_str) {
+            return first.to_string();
+        }
+    }
+    pick_str(entry, &["command", "cmd", "program", "template"]).unwrap_or_default()
+}
+
 fn pick_str(v: &Value, keys: &[&str]) -> Option<String> {
     for &k in keys {
         if let Some(s) = v.get(k).and_then(Value::as_str) {
@@ -128,4 +211,27 @@ fn pick_str(v: &Value, keys: &[&str]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_real_herdr_core_json_schema() {
+        let raw = r#"[{"address":"t1b","name":"review-mapper-claude","argv":["claude","review"],"foreground":{"name":"claude"},"status":{"app":"claude-code","state":"idle"}}]"#;
+        let list = parse_hc_ls_json(raw).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].id, "t1b");
+        assert_eq!(list[0].name, "review-mapper-claude");
+        assert_eq!(list[0].command, "claude");
+        assert_eq!(list[0].status, "idle:claude-code");
+    }
+
+    #[test]
+    fn surfaces_hc_error_envelopes() {
+        let raw = r#"{"error":{"kind":"unavailable","message":"core stopped"}}"#;
+        let err = parse_hc_ls_json(raw).unwrap_err();
+        assert!(format!("{err}").contains("core stopped"));
+    }
 }

@@ -15,7 +15,14 @@ pub trait LanguageAdapter: Send + Sync {
 
     fn infer_crate_and_module(&self, path: &str) -> (String, String);
 
+    fn is_dependency_manifest(&self, path: &str) -> bool {
+        path == "Cargo.toml" || path.ends_with("/Cargo.toml")
+    }
+
     fn is_doc_or_config_path(&self, path: &str) -> bool {
+        if self.is_dependency_manifest(path) {
+            return false;
+        }
         let lower = path.to_ascii_lowercase();
         lower.ends_with(".md")
             || lower.ends_with(".txt")
@@ -57,7 +64,7 @@ impl LanguageRegistry {
     }
 }
 
-/// Fallback adapter for non-Rust files (docs, configs, scripts, unsupported languages).
+/// Fallback adapter for non-Rust files (docs, configs, scripts, Cargo.toml, unsupported languages).
 pub struct GenericFallbackAdapter;
 
 impl LanguageAdapter for GenericFallbackAdapter {
@@ -72,6 +79,7 @@ impl LanguageAdapter for GenericFallbackAdapter {
     fn extract_symbols(&self, path: &str, source: &str) -> Vec<ExtractedSymbol> {
         let line_count = source.lines().count().max(1);
         let file_name = path.rsplit('/').next().unwrap_or(path).to_string();
+        let norm = normalize_whitespace(source);
         vec![ExtractedSymbol {
             local_key: format!("file::{file_name}"),
             name: file_name,
@@ -79,27 +87,32 @@ impl LanguageAdapter for GenericFallbackAdapter {
             kind: SymbolKind::FileBlock,
             visibility: Visibility::Unknown,
             line_range: 1..line_count + 1,
+            extra_covered_lines: Vec::new(),
             byte_range: 0..source.len(),
             signature: path.to_string(),
             source: source.to_string(),
-            normalized_body: normalize_whitespace(source),
+            code_tokens: norm.clone(),
+            normalized_body: norm,
             references: Vec::new(),
+            impl_target_type: None,
             is_test: false,
         }]
     }
 
     fn infer_crate_and_module(&self, path: &str) -> (String, String) {
-        let mut parts = path.split('/');
-        let first = parts.next().unwrap_or("root");
-        if path.contains('/') {
-            (first.to_string(), path.to_string())
+        let parts: Vec<&str> = path.split('/').collect();
+        if parts.len() >= 3 && (parts[0] == "crates" || parts[0] == "packages") {
+            return (parts[1].to_string(), path.to_string());
+        }
+        if parts.len() >= 2 {
+            (parts[0].to_string(), path.to_string())
         } else {
             ("root".to_string(), path.to_string())
         }
     }
 }
 
-/// Collapses all runs of whitespace into a single space for formatting-insensitive comparisons.
+/// Collapses all runs of whitespace into a single space.
 pub fn normalize_whitespace(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut prev_ws = true;

@@ -13,6 +13,8 @@ pub struct DiffTarget {
     pub repo_root: PathBuf,
     pub spec: String,
     pub base_ref: Option<String>,
+    /// `None` means working tree on disk; `Some(":INDEX")` means staged index;
+    /// `Some(<sha>)` means a git commit/ref.
     pub head_ref: Option<String>,
     pub title: String,
 }
@@ -62,6 +64,7 @@ pub struct RawHunk {
 pub enum SymbolKind {
     Struct,
     Enum,
+    Union,
     Trait,
     Impl,
     Function,
@@ -71,6 +74,7 @@ pub enum SymbolKind {
     TypeAlias,
     Macro,
     Module,
+    ReExport,
     Imports,
     Test,
     FileBlock,
@@ -81,6 +85,7 @@ impl SymbolKind {
         match self {
             SymbolKind::Struct => "struct",
             SymbolKind::Enum => "enum",
+            SymbolKind::Union => "union",
             SymbolKind::Trait => "trait",
             SymbolKind::Impl => "impl",
             SymbolKind::Function => "fn",
@@ -90,6 +95,7 @@ impl SymbolKind {
             SymbolKind::TypeAlias => "type",
             SymbolKind::Macro => "macro",
             SymbolKind::Module => "mod",
+            SymbolKind::ReExport => "reexp",
             SymbolKind::Imports => "use",
             SymbolKind::Test => "test",
             SymbolKind::FileBlock => "file",
@@ -125,26 +131,33 @@ impl Visibility {
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
 pub struct ExtractedSymbol {
-    /// Stable key within the file for matching before/after versions, e.g. `RegionStorage::save_chunk`.
+    /// Stable key within the file for matching before/after versions (includes normalized generics!).
     pub local_key: String,
-    /// Display name (short), e.g. `save_chunk` or `impl RegionStorage`.
+    /// Display name (short), e.g. `save_chunk` or `impl From<u32> for X`.
     pub name: String,
-    /// Enclosing container (e.g. `RegionStorage` or `Display for RegionStorage`).
+    /// Enclosing container (e.g. `RegionStorage` or `From<u32> for X`).
     pub container: Option<String>,
     pub kind: SymbolKind,
     pub visibility: Visibility,
-    /// 1-indexed inclusive line range in the file.
+    /// 1-indexed half-open line range in the file (includes attached doc comments & attributes).
     pub line_range: Range<usize>,
-    /// Byte span in the file.
+    /// Additional structural lines owned by this container (e.g. closing `}` of impl/mod)
+    /// so they never leak into `(top-level)` leftovers.
+    pub extra_covered_lines: Vec<usize>,
+    /// Byte span in the file (starts at line start to preserve indentation!).
     pub byte_range: Range<usize>,
-    /// Normalized signature text (for detecting API/signature changes vs body-only edits).
+    /// Normalized signature tokens (formatting-insensitive via AST tokens).
     pub signature: String,
-    /// Raw source text of the item.
+    /// Raw source text of the item (with original indentation preserved on line 1).
     pub source: String,
-    /// Normalized body text with whitespace collapsed (for detecting formatting-only or moved items).
+    /// AST token stream excluding comments/whitespace (for exact FormattingOnly / CommentsOnly detection).
+    pub code_tokens: String,
+    /// Normalized body text with whitespace collapsed (including comments).
     pub normalized_body: String,
     /// Referenced identifiers (calls, types, paths) inside this symbol.
     pub references: Vec<String>,
+    /// Optional owning type name for impl methods (kept separate from caller-importance edges).
+    pub impl_target_type: Option<String>,
     /// Whether this symbol lives inside a test module or has `#[test]` / `#[cfg(test)]`.
     pub is_test: bool,
 }
@@ -158,6 +171,7 @@ pub enum ChangeKind {
     SignatureChanged,
     Moved,
     FormattingOnly,
+    CommentsOnly,
 }
 
 impl ChangeKind {
@@ -169,6 +183,7 @@ impl ChangeKind {
             ChangeKind::SignatureChanged => "SIG",
             ChangeKind::Moved => "MOV",
             ChangeKind::FormattingOnly => "FMT",
+            ChangeKind::CommentsOnly => "DOC",
         }
     }
 }
@@ -176,7 +191,7 @@ impl ChangeKind {
 /// High-level review bucket determining guided reading order and noise filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ImpactCategory {
-    /// Public types, traits, struct/enum definitions, or function/method signature changes.
+    /// Public types, traits, struct/enum definitions, public signature changes, Cargo deps.
     ApiAndTypes,
     /// New or modified behavioral logic in functions/methods/impls.
     CoreLogic,
@@ -184,7 +199,7 @@ pub enum ImpactCategory {
     MechanicalRipple,
     /// Unit/integration tests and test helpers.
     Tests,
-    /// Docs, config, Cargo.toml, non-code files.
+    /// Docs, config, non-code files.
     DocsAndConfig,
 }
 
@@ -196,6 +211,16 @@ impl ImpactCategory {
             ImpactCategory::MechanicalRipple => "Mechanical & Ripples",
             ImpactCategory::Tests => "Tests",
             ImpactCategory::DocsAndConfig => "Docs & Config",
+        }
+    }
+
+    pub fn short_title(self) -> &'static str {
+        match self {
+            ImpactCategory::ApiAndTypes => "API",
+            ImpactCategory::CoreLogic => "Logic",
+            ImpactCategory::MechanicalRipple => "Ripple",
+            ImpactCategory::Tests => "Tests",
+            ImpactCategory::DocsAndConfig => "Docs",
         }
     }
 
@@ -217,6 +242,39 @@ impl ImpactCategory {
     }
 }
 
+/// Deterministic Rust hazard signal detected statically from added code lines.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct HazardChip {
+    pub kind: HazardKind,
+    pub line: Option<usize>,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum HazardKind {
+    Unsafe,
+    PanicPath,
+    ErrorSwallowed,
+    Concurrency,
+    PersistenceIo,
+    LintAllow,
+    DependencyChange,
+}
+
+impl HazardKind {
+    pub fn badge(self) -> &'static str {
+        match self {
+            HazardKind::Unsafe => "UNSAFE",
+            HazardKind::PanicPath => "PANIC",
+            HazardKind::ErrorSwallowed => "ERR-DROP",
+            HazardKind::Concurrency => "SYNC",
+            HazardKind::PersistenceIo => "FS/IO",
+            HazardKind::LintAllow => "ALLOW",
+            HazardKind::DependencyChange => "DEPS",
+        }
+    }
+}
+
 /// One line in a symbol-scoped diff.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffLine {
@@ -233,6 +291,7 @@ pub enum DiffLineKind {
     Context,
     Added,
     Removed,
+    Separator,
 }
 
 /// A reference from an unchanged file in the repo to a changed symbol (blast radius).
@@ -244,10 +303,20 @@ pub struct BlastRadiusRef {
     pub crate_name: Option<String>,
 }
 
+/// Deterministic chapter computed from connected components of the change graph.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeterministicChapter {
+    pub title: String,
+    pub subtitle: String,
+    pub item_ids: Vec<ItemId>,
+}
+
 /// A changed semantic item in the review map.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ReviewItem {
     pub id: ItemId,
+    /// Stable hash of `(file_path, qualified_name, old_source, new_source)` for persistent review tracking.
+    pub review_key: String,
     pub file_path: String,
     pub old_file_path: Option<String>,
     pub crate_name: String,
@@ -265,16 +334,24 @@ pub struct ReviewItem {
     pub new_signature: Option<String>,
     pub additions: usize,
     pub deletions: usize,
+    /// Compact hunk-scoped diff lines with exact file line numbers and `⋯` separators.
     pub diff_lines: Vec<DiffLine>,
+    /// Full symbol diff (all context lines) toggled with `e` in the TUI.
+    #[serde(skip)]
+    pub full_diff_lines: Vec<DiffLine>,
     /// Optional ripple shape tag if many items share the same mechanical call-site update.
     pub ripple_group: Option<String>,
     /// Short deterministic reasons explaining why this item is in its category/rank.
     pub signals: Vec<String>,
+    /// Deterministic static Rust hazard chips with exact evidence lines.
+    pub hazards: Vec<HazardChip>,
     /// Other changed items that this item calls/references.
     pub callees: Vec<ItemId>,
     /// Other changed items that call/reference this item.
     pub callers: Vec<ItemId>,
-    /// Unchanged call sites elsewhere in the repo referencing this symbol.
+    /// Changed test items that reference this item.
+    pub covering_tests: Vec<ItemId>,
+    /// Unchanged call sites elsewhere in the repo referencing this symbol (at `head_ref`).
     pub unchanged_callers: Vec<BlastRadiusRef>,
     /// Rank in the guided reading order (0 = read first).
     pub reading_rank: usize,
@@ -286,6 +363,7 @@ pub struct GraphEdge {
     pub from: ItemId,
     pub to: ItemId,
     pub via_symbol: String,
+    pub is_container_link: bool,
 }
 
 /// Structured AI enrichment attached on top of the deterministic ReviewMap.
@@ -324,6 +402,10 @@ pub struct MapStats {
     pub total_items: usize,
     pub total_additions: usize,
     pub total_deletions: usize,
+    /// Exact git diff line counts for cross-checking against symbol totals.
+    pub git_additions: usize,
+    pub git_deletions: usize,
+    pub hazard_items: usize,
     pub by_category: BTreeMap<String, usize>,
     pub crates_touched: Vec<String>,
     pub unchanged_caller_hits: usize,
@@ -335,6 +417,8 @@ pub struct ReviewMap {
     pub target: DiffTarget,
     pub items: Vec<ReviewItem>,
     pub edges: Vec<GraphEdge>,
+    /// Deterministic connected-component chapters (work with zero AI!).
+    pub deterministic_chapters: Vec<DeterministicChapter>,
     /// Item IDs sorted in guided reading order.
     pub reading_order: Vec<ItemId>,
     pub stats: MapStats,
