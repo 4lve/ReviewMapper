@@ -26,7 +26,9 @@ pub fn binary_exists(name: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Integration with Antigravity CLI (`agy --sandbox --mode plan --output-format json ... --print <prompt>`).
+/// Integration with Antigravity CLI (`agy --sandbox --disable-slash-commands --output-format json ... --print <prompt>`).
+/// Note: Intentionally omits `--mode plan` because Antigravity's plan mode creates an
+/// implementation-plan artifact and pauses for approval instead of replying directly.
 pub struct AgyBackend;
 
 impl AgyBackend {
@@ -46,8 +48,7 @@ impl AiBackend for AgyBackend {
             "agy",
             &[
                 "--sandbox",
-                "--mode",
-                "plan",
+                "--disable-slash-commands",
                 "--effort",
                 "low",
                 "--print-timeout",
@@ -73,8 +74,9 @@ impl AiBackend for AgyBackend {
             "agy",
             &[
                 "--sandbox",
-                "--mode",
-                "plan",
+                "--disable-slash-commands",
+                "--effort",
+                "low",
                 "--print-timeout",
                 "85s",
                 "--output-format",
@@ -404,7 +406,12 @@ pub fn extract_text_response(raw: &str) -> Result<String> {
                     }
                 }
             }
-            bail!("AI JSON response contained no text answer");
+            let reason = val
+            .get("finished_reason")
+            .or_else(|| val.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        bail!("AI JSON response contained no text answer (reason: {reason})");
         }
 
         check_envelope_error(&val)?;
@@ -415,7 +422,12 @@ pub fn extract_text_response(raw: &str) -> Result<String> {
                 }
             }
         }
-        bail!("AI JSON response contained no text answer");
+        let reason = val
+            .get("finished_reason")
+            .or_else(|| val.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        bail!("AI JSON response contained no text answer (reason: {reason})");
     }
 
     // Fallback plain text (strip leading CLI warning lines)

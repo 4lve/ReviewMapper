@@ -1697,9 +1697,9 @@ fn summarize_type_member_delta(item: &crate::model::ReviewItem) -> Option<Line<'
             rest.split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
                 .next()
                 .unwrap_or("")
-        } else if let Some((lhs, _)) = rest.split_once(':') {
-            // Struct field: `field_name: Type`
-            lhs.trim()
+        } else if let Some((lhs, rhs)) = rest.split_once(':') {
+            // Struct field: `field_name: Type` (ignore path `::` like `clippy::disallowed_types`)
+            if rhs.starts_with(':') { "" } else { lhs.trim() }
         } else {
             ""
         };
