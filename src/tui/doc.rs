@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::graph::{is_type_kind, trait_in_container};
 use crate::model::{
     ChangeKind, DiffLine, DiffLineKind, EdgeKind, FlowStep, ImpactCategory, ItemId, ReviewItem,
-    ReviewMap, RiskFlag, RiskSeverity,
+    KeyNote, ReviewMap, RiskFlag, RiskSeverity,
 };
 
 /// Deleted bodies longer than this start folded.
@@ -18,6 +18,7 @@ pub enum NoteKind {
     Removed,
     Warning,
     Risk(RiskSeverity),
+    Key,
 }
 
 #[derive(Debug, Clone)]
@@ -59,6 +60,8 @@ pub struct DocOptions<'a> {
     pub folds: &'a HashMap<ItemId, bool>,
     /// Likely defects the AI pointed at.
     pub flags: &'a HashMap<ItemId, Vec<RiskFlag>>,
+    /// Why the AI thinks a step matters.
+    pub key: &'a HashMap<ItemId, KeyNote>,
 }
 
 pub fn diff_of(item: &ReviewItem, full: bool) -> &[DiffLine] {
@@ -89,7 +92,7 @@ impl Doc {
             }
             in_tests = is_test;
 
-            let twin = match edit_fingerprint(item) {
+            let twin = match edit_fingerprint(item).filter(|_| step.attached.is_empty()) {
                 Some(print) => {
                     let first = *first_with.entry(print).or_insert(item.id);
                     (first != item.id).then_some(first)
@@ -105,12 +108,11 @@ impl Doc {
         self.rows.push(DocRow { step, depth, line });
     }
 
-    fn push_flag(&mut self, step: Option<ItemId>, depth: usize, flag: &RiskFlag) {
-        let rows = wrap_words(&flag.reason, 84);
-        for (i, row) in rows.into_iter().enumerate() {
-            let lead = if i == 0 { "▲ AI: " } else { "      " };
-            let note = DocLine::Note(NoteKind::Risk(flag.severity), format!("{lead}{row}"));
-            self.push(step, depth, note);
+    fn push_ai_note(&mut self, step: Option<ItemId>, depth: usize, note: &AiNote) {
+        let mark = if note.kind == NoteKind::Key { "★" } else { "▲" };
+        for (i, row) in wrap_words(note.text, 84).into_iter().enumerate() {
+            let text = if i == 0 { format!("{mark} AI: {row}") } else { format!("      {row}") };
+            self.push(step, depth, DocLine::Note(note.kind, text));
         }
     }
 
@@ -126,8 +128,9 @@ impl Doc {
         self.header_of.insert(item.id, self.rows.len());
         self.push(id, step.depth, DocLine::Header);
 
-        let lines = diff_of(item, opts.full).len();
-        let auto_fold = if opts.reviewed.contains(&item.id) {
+        let lines: usize = step.parts().map(|p| diff_of(&map.items[p], opts.full).len()).sum();
+        let done = step.parts().all(|p| opts.reviewed.contains(&p));
+        let auto_fold = if done {
             Some(format!("reviewed, {lines} lines"))
         } else if let Some(twin) = twin {
             let twin = map.items[twin].label();
@@ -145,25 +148,27 @@ impl Doc {
             None => auto_fold,
         };
 
-        if !opts.reviewed.contains(&item.id) {
+        if !done {
             for (kind, text) in notes(map, step) {
                 self.push(id, step.depth, DocLine::Note(kind, text));
             }
         }
         // A flag sits under the line it's about; without a visible line, at the top
-        let flags = opts.flags.get(&item.id).map_or(&[][..], Vec::as_slice);
-        for flag in flags.iter().filter(|f| folded.is_some() || f.line.is_none()) {
-            self.push_flag(id, step.depth, flag);
+        let ai_notes: Vec<AiNote> = step.parts().flat_map(|p| AiNote::about(p, opts)).collect();
+        for note in ai_notes.iter().filter(|n| folded.is_some() || n.line.is_none()) {
+            self.push_ai_note(id, step.depth, note);
         }
         if let Some(why) = folded {
             self.push(id, step.depth, DocLine::Folded(why));
         } else {
-            for &part in step.attached.iter().chain([&item.id]) {
+            for part in step.parts() {
                 for (index, line) in diff_of(&map.items[part], opts.full).iter().enumerate() {
                     self.push(id, step.depth, DocLine::Code { item: part, index });
-                    let here = |f: &&RiskFlag| f.line.is_some() && f.line == line.new_line;
-                    for flag in flags.iter().filter(here).filter(|_| part == item.id) {
-                        self.push_flag(id, step.depth, flag);
+                    let here = |n: &&AiNote| {
+                        n.item == part && n.line.is_some() && n.line == line.new_line
+                    };
+                    for note in ai_notes.iter().filter(here) {
+                        self.push_ai_note(id, step.depth, note);
                     }
                 }
             }
@@ -173,6 +178,31 @@ impl Doc {
             }
         }
         self.push(id, step.depth, DocLine::Blank);
+    }
+}
+
+struct AiNote<'a> {
+    item: ItemId,
+    line: Option<usize>,
+    kind: NoteKind,
+    text: &'a str,
+}
+
+impl<'a> AiNote<'a> {
+    fn about(item: ItemId, opts: &DocOptions<'a>) -> Vec<Self> {
+        let key = opts.key.get(&item).map(|k| Self {
+            item,
+            line: k.line,
+            kind: NoteKind::Key,
+            text: &k.why,
+        });
+        let flags = opts.flags.get(&item).into_iter().flatten().map(|f| Self {
+            item,
+            line: f.line,
+            kind: NoteKind::Risk(f.severity),
+            text: &f.reason,
+        });
+        key.into_iter().chain(flags).collect()
     }
 }
 
@@ -447,6 +477,7 @@ pub fn entry(job: &Job) -> u32 {
                 reviewed,
                 folds,
                 flags: &flags,
+                key: &HashMap::new(),
             };
             let doc = Doc::build(&map, std::slice::from_ref(&step), &options);
             // Under line 18 when it's visible, and never lost to a fold

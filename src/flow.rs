@@ -105,7 +105,61 @@ impl<'a> Builder<'a> {
             });
         }
         self.leftovers(&mut stories);
+        for story in &mut stories {
+            let steps = std::mem::take(&mut story.steps);
+            story.steps = self.settle_constants(steps);
+        }
         stories
+    }
+
+    /// Gives constants still on their own a place inside another step: the code using them, their
+    /// type, or one shared step for all constants of the same owner.
+    fn settle_constants(&self, mut steps: Vec<FlowStep>) -> Vec<FlowStep> {
+        let lone = |s: &FlowStep| {
+            s.depth == 0 && s.attached.is_empty() && self.items[s.item].is_constant()
+        };
+        let small = |id: ItemId| changed_lines(&self.items[id]) <= MAX_ATTACHED_LINES;
+        while let Some((at, user)) = (0..steps.len()).find_map(|at| {
+            let id = steps[at].item;
+            if !lone(&steps[at]) || !small(id) {
+                return None;
+            }
+            let uses = |s: &FlowStep| {
+                !self.items[s.item].is_constant()
+                    && s.parts()
+                        .any(|part| self.edges.iter().any(|e| e.from == part && e.to == id))
+            };
+            Some((at, steps.iter().position(uses)?))
+        }) {
+            let id = steps[at].item;
+            steps[user].attached.push(id);
+            steps[user].attached.sort_by_key(|&a| {
+                let it = &self.items[a];
+                (it.file_path.clone(), start_line(it))
+            });
+            steps.remove(at);
+        }
+
+        let mut steps = group_constants(self.items, steps);
+        while let Some((at, host)) = (0..steps.len()).find_map(|at| {
+            let step = &steps[at];
+            let item = &self.items[step.item];
+            let fits = step.depth == 0 && self.step_lines(step) <= MAX_ATTACHED_LINES;
+            let owner = self.owners[step.item].as_deref()?;
+            if !item.is_constant() || !fits {
+                return None;
+            }
+            let is_owner = |s: &FlowStep| {
+                let ty = &self.items[s.item];
+                is_type_kind(ty.kind) && ty.name == owner && ty.file_path == item.file_path
+            };
+            Some((at, steps.iter().position(is_owner)?))
+        }) {
+            let parts: Vec<ItemId> = steps[at].parts().collect();
+            steps[host].attached.extend(parts);
+            steps.remove(at);
+        }
+        steps
     }
 
     /// Entry points sharing a file and owner type start one story; callees nest beneath them.
@@ -242,7 +296,7 @@ impl<'a> Builder<'a> {
         }
         let mut homeless: BTreeMap<&str, Vec<ItemId>> = BTreeMap::new();
         for item in self.items {
-            if !is_constant(item) || is_aside(item) {
+            if !item.is_constant() || is_aside(item) {
                 continue;
             }
             self.placed.insert(item.id);
@@ -508,6 +562,50 @@ impl<'a> Builder<'a> {
     }
 }
 
+/// The steps to show, each nested under its nearest shown caller.
+pub fn keep_steps(steps: &[FlowStep], keep: impl Fn(&FlowStep) -> bool) -> Vec<FlowStep> {
+    let mut above: Vec<usize> = Vec::new();
+    let mut out = Vec::new();
+    for step in steps {
+        above.retain(|&depth| depth < step.depth);
+        if keep(step) {
+            out.push(FlowStep {
+                depth: above.len(),
+                ..step.clone()
+            });
+            above.push(step.depth);
+        }
+    }
+    out
+}
+
+/// Merges top-level constants of the same file and owner into one step, where the first one was.
+pub fn group_constants(items: &[ReviewItem], steps: Vec<FlowStep>) -> Vec<FlowStep> {
+    let mut out: Vec<FlowStep> = Vec::new();
+    let mut group_of: HashMap<(&str, Option<&str>), usize> = HashMap::new();
+    for step in steps {
+        let item = &items[step.item];
+        if step.depth > 0 || !item.is_constant() {
+            out.push(step);
+            continue;
+        }
+        let key = (item.file_path.as_str(), item.container.as_deref());
+        match group_of.get(&key) {
+            Some(&at) => {
+                let mut parts: Vec<ItemId> = out[at].parts().chain(step.parts()).collect();
+                parts.sort_by_key(|&id| start_line(&items[id]));
+                out[at].item = parts.pop().expect("has both steps");
+                out[at].attached = parts;
+            }
+            None => {
+                group_of.insert(key, out.len());
+                out.push(step);
+            }
+        }
+    }
+    out
+}
+
 fn plain_step(item: ItemId) -> FlowStep {
     FlowStep {
         item,
@@ -543,10 +641,6 @@ fn is_aside(item: &ReviewItem) -> bool {
     item.category.is_noise() || item.category == ImpactCategory::Tests
 }
 
-fn is_constant(item: &ReviewItem) -> bool {
-    matches!(item.kind, SymbolKind::Const | SymbolKind::Static)
-}
-
 fn is_behavior(item: &ReviewItem) -> bool {
-    is_code(item) && !is_aside(item) && !is_type_kind(item.kind) && !is_constant(item)
+    is_code(item) && !is_aside(item) && !is_type_kind(item.kind) && !item.is_constant()
 }

@@ -58,11 +58,15 @@ enum ExternalAction {
 pub fn run_tui(
     map: ReviewMap,
     ai_kind: AiBackendKind,
+    key_only: bool,
     load: &dyn Fn(&str) -> Result<ReviewMap>,
 ) -> Result<()> {
     let backend = create_backend(ai_kind);
     let mut bridge = AsyncBridge::new(backend.clone());
     let mut app = AppState::new(map, bridge.backend_name());
+    if key_only {
+        app.toggle_key_only();
+    }
 
     install_panic_hook();
 
@@ -78,7 +82,11 @@ pub fn run_tui(
                 Ok(map) => {
                     // A fresh channel, so late answers about the old diff go nowhere
                     bridge = AsyncBridge::new(backend.clone());
+                    let key_only = app.key_only;
                     app = AppState::new(map, bridge.backend_name());
+                    if key_only {
+                        app.toggle_key_only();
+                    }
                 }
                 Err(e) => {
                     app.status_toast = Some(format!("Could not load {spec}: {e:#}"));
@@ -717,6 +725,7 @@ fn handle_key(
         KeyCode::Char('R') => app.toggle_reviewed(true),
         KeyCode::Char('M') => app.bulk_toggle_group_reviewed(),
         KeyCode::Char('g') => app.open_links_modal(),
+        KeyCode::Char('s') => app.toggle_key_only(),
         KeyCode::Char('f') => app.toggle_subgraph_focus(),
         KeyCode::Char('[') | KeyCode::Backspace => app.navigate_back(),
         KeyCode::Char(']') => app.navigate_forward(),

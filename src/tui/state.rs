@@ -9,9 +9,10 @@ use crate::model::{
     AiEnrichment, BlastRadiusRef, DiffLineKind, FlowStep, ImpactCategory, ItemId, ReviewMap,
     StoryKind,
 };
+use crate::flow::{group_constants, keep_steps};
 use crate::outline::tree_prefixes_for;
 use crate::state_store::{load_cached_concepts, load_reviewed_items, save_reviewed_items};
-use crate::tui::doc::{Doc, DocLine, DocOptions, LinkIndex, diff_of};
+use crate::tui::doc::{Doc, DocLine, DocOptions, DocRow, LinkIndex, diff_of};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupMode {
@@ -169,6 +170,8 @@ pub struct AppState {
     pub hide_tests: bool,
     pub unreviewed_only: bool,
     pub hazards_only: bool,
+    /// Show only the changes that matter most.
+    pub key_only: bool,
     /// Optional Subgraph Focus Mode (`f`): show only this symbol + its direct callers/callees/tests.
     pub subgraph_focus: Option<ItemId>,
     pub search_active: bool,
@@ -200,8 +203,10 @@ pub struct AppState {
     pub code_height: usize,
     pub links: LinkIndex,
     folds: HashMap<ItemId, bool>,
-    /// Constants shown inside another step, mapped to that step.
+    /// Constants shown inside another step of the current view, mapped to that step.
     attached_to: HashMap<ItemId, ItemId>,
+    /// The current view's steps that hold constants.
+    combined: HashMap<ItemId, FlowStep>,
     story_index: HashMap<ItemId, usize>,
     back_stack: Vec<Place>,
     forward_stack: Vec<Place>,
@@ -249,13 +254,7 @@ impl AppState {
             .stories
             .iter()
             .enumerate()
-            .flat_map(|(i, story)| story.steps.iter().map(move |s| (s.item, i)))
-            .collect();
-        let attached_to = map
-            .stories
-            .iter()
-            .flat_map(|s| &s.steps)
-            .flat_map(|s| s.attached.iter().map(|&a| (a, s.item)))
+            .flat_map(|(i, story)| story.steps.iter().flat_map(FlowStep::parts).map(move |id| (id, i)))
             .collect();
         let restored_count = reviewed.len();
         let startup_msg = match (restored_count, &cached_ai) {
@@ -288,6 +287,7 @@ impl AppState {
             hide_tests: false,
             unreviewed_only: false,
             hazards_only: false,
+            key_only: false,
             subgraph_focus: None,
             search_active: false,
             search_query: String::new(),
@@ -310,7 +310,8 @@ impl AppState {
             code_height: 40,
             links,
             folds: HashMap::new(),
-            attached_to,
+            attached_to: HashMap::new(),
+            combined: HashMap::new(),
             story_index,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
@@ -353,10 +354,62 @@ impl AppState {
 
     /// The step an item is shown in: itself, or the step a constant is attached to.
     pub fn host_of(&self, id: ItemId) -> Option<ItemId> {
-        match self.group_mode {
-            GroupMode::Flow => Some(self.attached_to.get(&id).copied().unwrap_or(id)),
-            _ => Some(id),
+        Some(self.attached_to.get(&id).copied().unwrap_or(id))
+    }
+
+    fn parts_of(&self, step: ItemId) -> Vec<ItemId> {
+        self.combined
+            .get(&step)
+            .map_or_else(|| vec![step], |s| s.parts().collect())
+    }
+
+    /// A step is done once everything shown in it is.
+    pub fn step_done(&self, step: ItemId) -> bool {
+        self.parts_of(step).iter().all(|id| self.reviewed.contains(id))
+    }
+
+    pub fn step_label(&self, step: ItemId) -> String {
+        match self.combined.get(&step) {
+            Some(s) => s.label(&self.map.items),
+            None => self.map.items[step].label(),
         }
+    }
+
+    /// Added and removed lines, including the constants shown with the step.
+    pub fn step_size(&self, step: ItemId) -> (usize, usize) {
+        let parts = self.parts_of(step);
+        let items = parts.iter().map(|&id| &self.map.items[id]);
+        items.fold((0, 0), |(a, d), i| (a + i.additions, d + i.deletions))
+    }
+
+    /// The AI's picks and what it flagged when it has run, else the ones the tool ranks highest.
+    pub fn key_set(&self) -> HashSet<ItemId> {
+        match self.ai.as_ref().filter(|ai| !ai.key_steps.is_empty()) {
+            Some(ai) => ai.key_steps.keys().chain(ai.risk_flags.keys()).copied().collect(),
+            None => self.map.key_items.iter().copied().collect(),
+        }
+    }
+
+    pub fn toggle_key_only(&mut self) {
+        if !self.key_only && self.key_set().is_empty() {
+            self.status_toast = Some("No part of this change stands out, so all of it is shown".into());
+            return;
+        }
+        self.key_only = !self.key_only;
+        if self.key_only {
+            self.collapsed_groups.clear();
+            let key = self.key_set();
+            let size = |id: &ItemId| self.map.items[*id].additions + self.map.items[*id].deletions;
+            let total = self.map.stats.git_additions + self.map.stats.git_deletions;
+            self.status_toast = Some(format!(
+                "The {} changes that matter most, {} of {total} changed lines. s shows everything.",
+                key.len(),
+                key.iter().map(size).sum::<usize>()
+            ));
+        } else {
+            self.status_toast = Some("Showing everything".into());
+        }
+        self.rebuild_rows();
     }
 
     /// Index of the story holding an item.
@@ -411,6 +464,7 @@ impl AppState {
                 .map(|ch| ch.item_ids.iter().copied().collect())
         });
 
+        let key_set = self.key_only.then(|| self.key_set());
         let visible_ids: Vec<ItemId> = self
             .map
             .reading_order
@@ -429,6 +483,9 @@ impl AppState {
                     if !cset.contains(&id) {
                         return false;
                     }
+                }
+                if key_set.as_ref().is_some_and(|key| !key.contains(&id)) {
+                    return false;
                 }
                 if self.hide_noise && item.category.is_noise() {
                     return false;
@@ -545,6 +602,25 @@ impl AppState {
             }
         }
 
+        self.attached_to.clear();
+        self.combined.clear();
+        for row in &rows {
+            let MapRow::GroupHeader { steps, .. } = row else {
+                continue;
+            };
+            for step in steps.iter().filter(|s| !s.attached.is_empty()) {
+                for &part in &step.attached {
+                    self.attached_to.insert(part, step.item);
+                }
+                self.combined.insert(step.item, step.clone());
+            }
+        }
+        // Counted here because it takes the combined steps above
+        for row in &mut rows {
+            if let MapRow::GroupHeader { steps, reviewed_count, .. } = row {
+                *reviewed_count = steps.iter().filter(|s| self.step_done(s.item)).count();
+            }
+        }
         self.rows = rows;
         self.doc_key.clear();
 
@@ -632,6 +708,7 @@ impl AppState {
             return;
         }
         let no_flags = HashMap::new();
+        let no_key = HashMap::new();
         let flags = self.ai.as_ref().map_or(&no_flags, |ai| &ai.risk_flags);
         self.doc = Doc::build(
             &self.map,
@@ -643,6 +720,7 @@ impl AppState {
                 reviewed: &self.reviewed,
                 folds: &self.folds,
                 flags,
+                key: self.ai.as_ref().map_or(&no_key, |ai| &ai.key_steps),
             },
         );
         self.doc_key = key.clone();
@@ -686,18 +764,15 @@ impl AppState {
             key,
             title,
             subtitle,
-            steps: steps.collect(),
+            steps: group_constants(&self.map.items, steps.collect()),
             kind: StoryKind::Behavior,
             concept_index: None,
         })
     }
 
     fn visible_steps(&self, story: usize, visible: &HashSet<ItemId>) -> Vec<FlowStep> {
-        let shown = |s: &&FlowStep| {
-            visible.contains(&s.item) || s.attached.iter().any(|a| visible.contains(a))
-        };
         let steps = &self.map.stories[story].steps;
-        steps.iter().filter(shown).cloned().collect()
+        keep_steps(steps, |s| s.parts().any(|id| visible.contains(&id)))
     }
 
     /// A story as a group; empty when filters hide all of it.
@@ -710,7 +785,12 @@ impl AppState {
         self.group_rows(Group {
             key: format!("flow:{index}"),
             title: format!("{indent}{}. {}", index + 1, story.title),
-            subtitle: Some(story.subtitle.clone()),
+            subtitle: Some(if self.key_only && steps.len() < story.steps.len() {
+                let (shown, all) = (steps.len(), story.steps.len());
+                format!("{shown} of {all} steps, s shows the rest  ({})", story.subtitle)
+            } else {
+                story.subtitle.clone()
+            }),
             steps,
             kind: story.kind,
             concept_index: None,
@@ -735,12 +815,11 @@ impl AppState {
         }
         let key = index.map_or("concept:other".to_string(), |i| format!("concept:{i}"));
         let collapsed = self.collapsed_groups.contains(&key);
-        let done = |s: &&FlowStep| self.reviewed.contains(&s.item);
         let mut rows = vec![MapRow::GroupHeader {
             key,
             title,
             subtitle,
-            reviewed_count: steps.iter().filter(done).count(),
+            reviewed_count: 0,
             steps,
             kind: StoryKind::Behavior,
             collapsed,
@@ -766,12 +845,11 @@ impl AppState {
                 .map(|(prefix, s)| MapRow::Item { id: s.item, prefix })
                 .collect()
         };
-        let done = |s: &&FlowStep| self.reviewed.contains(&s.item);
         let mut rows = vec![MapRow::GroupHeader {
             key: group.key,
             title: group.title,
             subtitle: group.subtitle,
-            reviewed_count: group.steps.iter().filter(done).count(),
+            reviewed_count: 0,
             steps: group.steps,
             kind: group.kind,
             collapsed,
@@ -918,7 +996,7 @@ impl AppState {
         };
         let item_ids: Vec<ItemId> = steps
             .iter()
-            .flat_map(|s| s.attached.iter().copied().chain([s.item]))
+            .flat_map(FlowStep::parts)
             .collect();
         let all_done = item_ids.iter().all(|id| self.reviewed.contains(id));
         if all_done {
@@ -942,15 +1020,8 @@ impl AppState {
         let Some(id) = self.current_item_id() else {
             return;
         };
-        let now_reviewed = if self.reviewed.contains(&id) {
-            self.reviewed.remove(&id);
-            false
-        } else {
-            self.reviewed.insert(id);
-            true
-        };
-        let attached = self.attached_to.iter().filter(|(_, host)| **host == id);
-        for (&part, _) in attached {
+        let now_reviewed = !self.step_done(id);
+        for part in self.parts_of(id) {
             if now_reviewed {
                 self.reviewed.insert(part);
             } else {
@@ -975,22 +1046,30 @@ impl AppState {
         }
     }
 
+    fn all_done_message(&self) -> String {
+        if self.key_only {
+            "All key changes reviewed. s shows the rest.".into()
+        } else {
+            "All visible items marked reviewed!".into()
+        }
+    }
+
     fn select_item_at_or_after(&mut self, start_idx: usize) {
         if self.rows.is_empty() {
-            self.status_toast = Some("All visible items marked reviewed!".into());
+            self.status_toast = Some(self.all_done_message());
             return;
         }
         let len = self.rows.len();
         for offset in 0..len {
             let idx = (start_idx + offset) % len;
             if let MapRow::Item { id, .. } = self.rows[idx] {
-                if !self.reviewed.contains(&id) {
+                if !self.step_done(id) {
                     self.select_row(idx);
                     return;
                 }
             }
         }
-        self.status_toast = Some("All visible items marked reviewed!".into());
+        self.status_toast = Some(self.all_done_message());
     }
 
     pub fn jump_next_unreviewed(&mut self) {
@@ -1007,13 +1086,13 @@ impl AppState {
         if query.is_empty() {
             return;
         }
-        let mut best: Option<(u8, String, ItemId)> = None;
+        let mut best: Option<(u8, String, ItemId, ItemId)> = None;
         for row in &self.rows {
             let MapRow::GroupHeader { key, steps, .. } = row else {
                 continue;
             };
-            for step in steps {
-                let item = &self.map.items[step.item];
+            for (host, part) in steps.iter().flat_map(|s| s.parts().map(|p| (s.item, p))) {
+                let item = &self.map.items[part];
                 let name = item.name.to_ascii_lowercase();
                 let rank = if name == query || item.label().to_ascii_lowercase() == query {
                     0
@@ -1025,12 +1104,12 @@ impl AppState {
                     continue;
                 };
                 // Later groups win ties: a concept's own heading comes before its stories
-                if best.as_ref().is_none_or(|(r, _, id)| rank < *r || *id == step.item) {
-                    best = Some((rank, key.clone(), step.item));
+                if best.as_ref().is_none_or(|(r, _, _, id)| rank < *r || *id == part) {
+                    best = Some((rank, key.clone(), host, part));
                 }
             }
         }
-        let Some((_, key, target)) = best else {
+        let Some((_, key, target, part)) = best else {
             return;
         };
         if self.collapsed_groups.remove(&key) {
@@ -1039,6 +1118,18 @@ impl AppState {
         let is_target = |r: &MapRow| matches!(r, MapRow::Item { id, .. } if *id == target);
         if let Some(row) = self.rows.iter().position(is_target) {
             self.select_row(row);
+            self.show_part(part);
+        }
+    }
+
+    /// Puts the cursor on a constant shown inside the selected step.
+    fn show_part(&mut self, part: ItemId) {
+        if !self.attached_to.contains_key(&part) {
+            return;
+        }
+        let is_part = |r: &DocRow| matches!(r.line, DocLine::Code { item, .. } if item == part);
+        if let Some(row) = self.doc.rows.iter().position(is_part) {
+            self.cursor = row;
         }
     }
 
@@ -1050,16 +1141,23 @@ impl AppState {
             }
         }
 
-        // Constants live inside the step that uses them
-        let target_id = match self.attached_to.get(&target_id) {
-            Some(&host) if self.group_mode == GroupMode::Flow => host,
-            _ => target_id,
-        };
+        // Constants live inside another step
+        let wanted = target_id;
+        let target_id = self.host_of(target_id).unwrap_or(target_id);
 
         // If target is hidden by a filter or collapsed group (in ANY mode, including Chapters!),
         // clear the blocking constraint so Map & Code stay 100% synchronized.
         let mut need_rebuild = false;
         if let Some(item) = self.map.item(target_id) {
+            let shown = |s: &FlowStep| s.item == target_id;
+            let listed = self.rows.iter().any(
+                |r| matches!(r, MapRow::GroupHeader { steps, .. } if steps.iter().any(shown)),
+            );
+            if self.key_only && !listed {
+                self.key_only = false;
+                self.status_toast = Some("Showing everything again. s: key changes only".into());
+                need_rebuild = true;
+            }
             if self.hide_noise && item.category.is_noise() {
                 self.hide_noise = false;
                 need_rebuild = true;
@@ -1123,6 +1221,7 @@ impl AppState {
         if need_rebuild {
             self.rebuild_rows();
         }
+        let target_id = self.host_of(wanted).unwrap_or(wanted);
 
         if let Some(pos) = self
             .rows
@@ -1130,6 +1229,7 @@ impl AppState {
             .position(|r| matches!(r, MapRow::Item { id, .. } if *id == target_id))
         {
             self.select_row(pos);
+            self.show_part(wanted);
         }
         self.dirty = true;
     }

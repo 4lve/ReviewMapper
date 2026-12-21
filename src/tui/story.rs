@@ -171,6 +171,7 @@ fn render_row(state: &AppState, index: usize, row: &DocRow) -> Line<'static> {
                 NoteKind::Removed => COLOR_RED,
                 NoteKind::Warning => COLOR_YELLOW,
                 NoteKind::Risk(severity) => severity_color(*severity),
+                NoteKind::Key => COLOR_ACCENT,
             };
             spans.push(Span::styled(
                 format!("     {text}"),
@@ -198,7 +199,7 @@ fn header_spans(state: &AppState, item: &ReviewItem) -> Vec<Span<'static>> {
             Style::default().fg(color).add_modifier(bold),
         ),
         Span::styled(
-            item.label(),
+            state.step_label(item.id),
             Style::default().fg(Color::White).add_modifier(bold),
         ),
         Span::styled(
@@ -206,19 +207,20 @@ fn header_spans(state: &AppState, item: &ReviewItem) -> Vec<Span<'static>> {
             muted,
         ),
     ];
-    if item.additions > 0 {
+    let (additions, deletions) = state.step_size(item.id);
+    if additions > 0 {
         spans.push(Span::styled(
-            format!("  +{}", item.additions),
+            format!("  +{additions}"),
             Style::default().fg(COLOR_GREEN),
         ));
     }
-    if item.deletions > 0 {
+    if deletions > 0 {
         spans.push(Span::styled(
-            format!("  -{}", item.deletions),
+            format!("  -{deletions}"),
             Style::default().fg(COLOR_RED),
         ));
     }
-    if state.reviewed.contains(&item.id) {
+    if state.step_done(item.id) {
         spans.push(Span::styled("  ✓", Style::default().fg(COLOR_GREEN)));
     }
     spans

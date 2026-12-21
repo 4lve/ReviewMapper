@@ -2,9 +2,11 @@
 
 use std::fmt::Write;
 
-use crate::model::{DiffLineKind, FlowStory, ReviewItem, ReviewMap};
+use crate::flow::keep_steps;
+use crate::model::{DiffLineKind, FlowStep, ReviewItem, ReviewMap};
 
-pub fn render(map: &ReviewMap, with_code: bool) -> String {
+pub fn render(map: &ReviewMap, with_code: bool, key_only: bool) -> String {
+    let key_only = key_only && !map.key_items.is_empty();
     let mut out = String::new();
     let s = &map.stats;
     let _ = writeln!(
@@ -17,19 +19,24 @@ pub fn render(map: &ReviewMap, with_code: bool) -> String {
         map.stories.len()
     );
     for (i, story) in map.stories.iter().enumerate() {
+        let wanted = |s: &FlowStep| !key_only || map.key_items.contains(&s.item);
+        let steps = keep_steps(&story.steps, wanted);
+        if steps.is_empty() {
+            continue;
+        }
         let _ = writeln!(out, "\n{}. {}  ({})", i + 1, story.title, story.subtitle);
-        for (row, prefix) in tree_prefixes(story).into_iter().enumerate() {
-            let step = &story.steps[row];
+        let depths: Vec<usize> = steps.iter().map(|s| s.depth).collect();
+        for (step, prefix) in steps.iter().zip(tree_prefixes_for(&depths)) {
             let item = &map.items[step.item];
-            let _ = writeln!(out, "   {prefix}{}", describe(item));
-            if !with_code && !step.attached.is_empty() {
+            let _ = writeln!(out, "   {prefix}{}", describe(map, step));
+            if !with_code && !item.is_constant() && !step.attached.is_empty() {
                 let names: Vec<&str> = step
                     .attached
                     .iter()
                     .map(|&id| map.items[id].name.as_str())
                     .collect();
                 let indent = "  ".repeat(step.depth + 1);
-                let _ = writeln!(out, "   {indent}uses {}", names.join(", "));
+                let _ = writeln!(out, "   {indent}with {}", names.join(", "));
             }
             if with_code {
                 for &id in step.attached.iter().chain([&step.item]) {
@@ -41,13 +48,15 @@ pub fn render(map: &ReviewMap, with_code: bool) -> String {
     out
 }
 
-fn describe(item: &ReviewItem) -> String {
+fn describe(map: &ReviewMap, step: &FlowStep) -> String {
+    let item = &map.items[step.item];
+    let parts = || step.parts().map(|id| &map.items[id]);
     let mut line = format!(
         "{} {} +{} -{}  {}:{}",
         item.change_kind.badge(),
-        item.label(),
-        item.additions,
-        item.deletions,
+        step.label(&map.items),
+        parts().map(|i| i.additions).sum::<usize>(),
+        parts().map(|i| i.deletions).sum::<usize>(),
         item.file_path,
         item.start_line()
     );
@@ -83,11 +92,6 @@ fn write_diff(out: &mut String, item: &ReviewItem) {
 }
 
 /// Box-drawing prefixes that turn step depths into a call tree.
-pub fn tree_prefixes(story: &FlowStory) -> Vec<String> {
-    let depths: Vec<usize> = story.steps.iter().map(|s| s.depth).collect();
-    tree_prefixes_for(&depths)
-}
-
 pub fn tree_prefixes_for(depths: &[usize]) -> Vec<String> {
     // Walking backwards tells each row whether a later sibling continues its branch
     let mut open: Vec<bool> = Vec::new();

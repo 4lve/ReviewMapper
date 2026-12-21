@@ -128,9 +128,9 @@ fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
             format!(" AI({}): clustering… ", state.ai_backend_name),
             Style::default().fg(Color::Black).bg(COLOR_YELLOW),
         )
-    } else if state.ai.is_some() {
+    } else if let Some(ai) = &state.ai {
         Span::styled(
-            format!(" AI({}): enriched ", state.ai_backend_name),
+            format!(" AI: concepts by {} ", ai.backend),
             Style::default().fg(Color::Black).bg(COLOR_GREEN),
         )
     } else {
@@ -141,7 +141,13 @@ fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
     };
 
     let total = state.map.items.len();
-    let progress = format!("{}/{total} reviewed", state.reviewed.len());
+    let progress = if state.key_only {
+        let key = state.key_set();
+        let done = key.iter().filter(|id| state.reviewed.contains(id)).count();
+        format!("{done}/{} key changes reviewed", key.len())
+    } else {
+        format!("{}/{total} reviewed", state.reviewed.len())
+    };
 
     let stack_hint = match &state.map.target.other_base {
         Some(o) if o.included => Span::styled(
@@ -217,6 +223,9 @@ fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
         state.hazards_only,
         COLOR_ORANGE,
     ));
+
+    tab_spans.push(Span::raw(" "));
+    tab_spans.push(filter_chip("[s]Key only", state.key_only, COLOR_YELLOW));
 
     if let Some(ci) = state.concept_focus {
         let total = state.ai.as_ref().map(|a| a.concepts.len()).unwrap_or(0);
@@ -352,6 +361,7 @@ fn map_rows(state: &AppState, width: usize) -> Vec<ListItem<'static>> {
     let width = width.saturating_sub(2);
     let muted = Style::default().fg(COLOR_MUTED);
     let mut previous_owner = String::new();
+    let key_set = state.key_set();
     let mut out = Vec::with_capacity(state.rows.len());
 
     for row in &state.rows {
@@ -383,7 +393,7 @@ fn map_rows(state: &AppState, width: usize) -> Vec<ListItem<'static>> {
             }
             MapRow::Item { id, prefix } => {
                 let item = &state.map.items[*id];
-                let reviewed = state.reviewed.contains(id);
+                let reviewed = state.step_done(*id);
                 let mut left = vec![
                     Span::raw(if reviewed { "" } else { "  " }),
                     Span::styled(
@@ -408,7 +418,10 @@ fn map_rows(state: &AppState, width: usize) -> Vec<ListItem<'static>> {
                 }
 
                 // The type name is only worth its width when it differs from the row above
-                let label = item.label();
+                if !state.key_only && key_set.contains(id) {
+                    left.push(Span::styled("★ ", Style::default().fg(COLOR_YELLOW)));
+                }
+                let label = state.step_label(*id);
                 let name_style = if reviewed {
                     muted
                 } else {
@@ -434,11 +447,12 @@ fn map_rows(state: &AppState, width: usize) -> Vec<ListItem<'static>> {
                 if item.breaks_callers() && !item.unchanged_callers.is_empty() {
                     right.push_str(&format!("⚠{} ", item.unchanged_callers.len()));
                 }
-                if item.additions > 0 {
-                    right.push_str(&format!("+{}", item.additions));
+                let (additions, deletions) = state.step_size(*id);
+                if additions > 0 {
+                    right.push_str(&format!("+{additions}"));
                 }
-                if item.deletions > 0 {
-                    right.push_str(&format!("-{}", item.deletions));
+                if deletions > 0 {
+                    right.push_str(&format!("-{deletions}"));
                 }
                 (left, right, muted)
             }
@@ -612,7 +626,7 @@ fn render_concept_overview_pane(
     let (mut done, mut total_steps) = (0, 0);
     for step in steps {
         total_steps += 1;
-        done += usize::from(state.reviewed.contains(&step.item));
+        done += usize::from(step.parts().all(|id| state.reviewed.contains(&id)));
     }
     let items: Vec<&ReviewItem> = concept.item_ids.iter().map(|&id| &state.map.items[id]).collect();
     let files: std::collections::BTreeSet<&str> =
@@ -668,11 +682,29 @@ fn render_concept_overview_pane(
         }
     }
 
+    let key: Vec<(&ReviewItem, &crate::model::KeyNote)> = items
+        .iter()
+        .filter_map(|&i| Some((i, ai.key_steps.get(&i.id)?)))
+        .collect();
+    if !key.is_empty() {
+        body.push(Line::from(""));
+        body.push(heading("Key code (s shows only this)"));
+        for (item, note) in key {
+            let line = note.line.unwrap_or(item.start_line());
+            body.push(Line::from(vec![
+                Span::styled("★ ", Style::default().fg(COLOR_YELLOW)),
+                Span::styled(item.label(), Style::default().fg(Color::White)),
+                Span::styled(format!(":{line}  {}", note.why), muted),
+            ]));
+        }
+    }
+
     body.push(Line::from(""));
     body.push(heading("Read in this order"));
     for &s in &concept.stories {
         let story = &state.map.stories[s];
-        let done = story.steps.iter().all(|step| state.reviewed.contains(&step.item));
+        let mut parts = story.steps.iter().flat_map(|step| step.parts());
+        let done = parts.all(|id| state.reviewed.contains(&id));
         body.push(Line::from(vec![
             Span::styled(
                 if done { "✓ " } else { "  " },
@@ -1138,6 +1170,7 @@ fn render_help_modal(f: &mut Frame, scroll: &mut usize) {
         Line::from("  M                   Mark the whole story (on its heading)"),
         Line::from("  c                   Collapse / expand all stories"),
         Line::from("  n / t / u / !       Hide noise / hide tests / unreviewed / hazards only"),
+        Line::from("  s                   Only the key changes (★), about a fifth of the code"),
         Line::from("  f                   Only this item and its neighbors"),
         Line::from("  /  (Esc clears)     Search names, paths and changed lines"),
         Line::from(""),
@@ -1324,6 +1357,7 @@ mod tests {
                 item_ids: vec![0, 1],
             }],
             risk_flags: std::collections::HashMap::new(),
+            key_steps: std::collections::HashMap::new(),
         });
         app.concepts_enabled = true;
         app.rebuild_rows();

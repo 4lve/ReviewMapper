@@ -352,8 +352,33 @@ pub struct FlowStep {
     pub depth: usize,
     /// The step that calls (or declares, for trait impls) this one.
     pub parent: Option<ItemId>,
-    /// Small constants shown directly above the code that uses them.
+    /// Small constants shown directly above the code that uses them. When `item` is a constant
+    /// itself, the constants before it in the same group.
     pub attached: Vec<ItemId>,
+}
+
+impl FlowStep {
+    /// Everything shown in this step, in display order.
+    pub fn parts(&self) -> impl Iterator<Item = ItemId> + '_ {
+        self.attached.iter().copied().chain([self.item])
+    }
+
+    /// "9 constants: A, B, C…" when the step is a run of constants, else the item's own name.
+    pub fn label(&self, items: &[ReviewItem]) -> String {
+        let last = &items[self.item];
+        if self.attached.is_empty() || !last.is_constant() {
+            return last.label();
+        }
+        let label = last.label();
+        let owner = label.rsplit_once("::").map(|(owner, _)| format!("{owner} · "));
+        let names: Vec<&str> = self.parts().map(|id| items[id].name.as_str()).collect();
+        format!(
+            "{}{} constants: {}",
+            owner.unwrap_or_default(),
+            names.len(),
+            names.join(", ")
+        )
+    }
 }
 
 /// A slice of the change that reads as one continuous piece of code, in execution order.
@@ -429,9 +454,15 @@ pub enum EdgeKind {
 
 impl ReviewItem {
     /// `Type::name` without generics or trait noise; what a programmer would call it in chat.
+    pub fn is_constant(&self) -> bool {
+        matches!(self.kind, SymbolKind::Const | SymbolKind::Static)
+    }
+
     pub fn label(&self) -> String {
         match self.kind {
-            SymbolKind::Method => {
+            SymbolKind::Method | SymbolKind::Const | SymbolKind::Static
+                if self.container.is_some() =>
+            {
                 let container = self.container.as_deref().unwrap_or("");
                 let ty = container.split_once(" for ").map_or(container, |(_, ty)| ty);
                 let ty = ty.split('<').next().unwrap_or(ty);
@@ -480,6 +511,15 @@ pub struct AiEnrichment {
     pub backend: String,
     pub concepts: Vec<AiConcept>,
     pub risk_flags: HashMap<ItemId, Vec<RiskFlag>>,
+    /// The code to read first, with what there is to understand about it.
+    #[serde(default)]
+    pub key_steps: HashMap<ItemId, KeyNote>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyNote {
+    pub line: Option<usize>,
+    pub why: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -536,6 +576,8 @@ pub struct ReviewMap {
     pub edges: Vec<GraphEdge>,
     /// Entry points with the changed code they run, in call order.
     pub stories: Vec<FlowStory>,
+    /// The items to read when there's no time for all of them, in story order.
+    pub key_items: Vec<ItemId>,
     /// Item IDs sorted in guided reading order.
     pub reading_order: Vec<ItemId>,
     pub stats: MapStats,

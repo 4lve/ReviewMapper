@@ -28,9 +28,16 @@ review-mapper 1033 --dump --code # print the stories instead of opening the TUI
 | `g`, `[` | uses and users of the step, jump back |
 | `e`, `w`, `z` | full context, wrap, zoom |
 | `R` | mark reviewed and go on |
+| `s` | only the key changes, about a fifth of the code (also `--key`) |
 | `i` | the author's description |
 | `b` | on a stacked branch: include or leave out the branch below it |
 | `F1` | everything else |
+
+Short on time? `s` keeps only the code that matters most: core logic, locking, disk writes and
+changed behavior, spread over the whole change. These steps carry a `★` in the full view. After an
+AI run (`C`) the AI picks them instead, and says at the line what idea or rule the code relies on.
+
+Constants sit inside the code or type using them; the rest share one step per file and type.
 
 Underlined names are changed by the same diff; `↓`, `↑` and `→ story 3` say where to read them.
 Reviewed marks are stored under `.git/review-mapper` and reopen when that code changes again.
@@ -39,8 +46,8 @@ Reviewed marks are stored under `.git/review-mapper` and reopen when that code c
 
 Optional, through the `claude` or `agy` CLI, and only when you ask. `--ai none` turns it off.
 
-- `C` groups the stories into concepts (tab `3`), still in call order, and marks possible defects
-  under the line they're about. Results are cached per diff.
+- `C` groups the stories into concepts (tab `3`), still in call order, picks the key
+  changes, and marks possible defects under the line they're about. Results are cached per diff.
 - `?` asks about the line under the cursor; `A` continues in the CLI itself.
 
 When the reviewed commit isn't checked out, both read an exported copy of it in

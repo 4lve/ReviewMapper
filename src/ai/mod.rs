@@ -10,7 +10,7 @@ use anyhow::{Result, bail};
 use serde::Deserialize;
 
 use crate::model::{
-    AiConcept, AiEnrichment, ChangeKind, DiffLineKind, FlowStory, ImpactCategory, ItemId,
+    AiConcept, AiEnrichment, ChangeKind, DiffLineKind, FlowStep, FlowStory, ImpactCategory, ItemId, KeyNote,
     ReviewItem, ReviewMap, RiskFlag, RiskSeverity, StoryKind,
 };
 use crate::tui::state::HerdrTerminal;
@@ -178,6 +178,18 @@ pub const CLUSTER_JSON_SCHEMA: &str = r#"{
         "required": ["title", "intent", "stories"]
       }
     },
+    "key_steps": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "item_id": { "type": "integer" },
+          "line": { "type": "integer" },
+          "why": { "type": "string" }
+        },
+        "required": ["item_id", "line", "why"]
+      }
+    },
     "risk_flags": {
       "type": "array",
       "items": {
@@ -192,12 +204,14 @@ pub const CLUSTER_JSON_SCHEMA: &str = r#"{
       }
     }
   },
-  "required": ["concepts", "risk_flags"]
+  "required": ["concepts", "key_steps", "risk_flags"]
 }"#;
 
 #[derive(Debug, Deserialize)]
 struct RawClusterResponse {
     concepts: Vec<RawConcept>,
+    #[serde(default)]
+    key_steps: Vec<RawKeyStep>,
     #[serde(default)]
     risk_flags: Vec<RawRiskFlag>,
 }
@@ -209,6 +223,13 @@ struct RawConcept {
     #[serde(default)]
     depends_on: Vec<usize>,
     stories: Vec<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawKeyStep {
+    item_id: usize,
+    line: Option<usize>,
+    why: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -244,7 +265,12 @@ pub fn build_cluster_prompt(map: &ReviewMap, max_bytes: usize) -> String {
          - title: max 40 characters, names the thing that changed.\n\
          - intent: one plain sentence, max 140 characters: how behavior differs from before. No filler like \"improves\" or \"enhances\" without saying how.\n\
          - depends_on: 0-based indices of at most 2 earlier concepts.\n\n\
-         2. risk_flags: likely defects in the code shown. A senior reviewer must agree each is worth a comment.\n\
+         2. key_steps: the code to read for someone who will only read a fifth of the change, 1 to 4 items per concept.\n\
+         - Pick where the central idea is implemented, and decisions that are costly to get wrong: ordering, locking, persistence, invariants, public contracts.\n\
+         - Never pick tests, plumbing, simple getters or constants.\n\
+         - line is the number printed before the line that carries it.\n\
+         - why: max 140 characters: the idea or rule this code relies on, not what the function is called.\n\n\
+         3. risk_flags: likely defects in the code shown. A senior reviewer must agree each is worth a comment.\n\
          - item_id is the #number, line is the number printed before the exact offending code line.\n\
          - reason: max 200 characters: the concrete input, state or interleaving, then what goes wrong.\n\
          - Never flag that something is complex, large or needs checking. No \"verify\", \"ensure\" or \"consider\".\n\
@@ -297,10 +323,22 @@ pub fn build_cluster_prompt(map: &ReviewMap, max_bytes: usize) -> String {
         let hazard = if item.hazards.is_empty() { 0 } else { 40 };
         std::cmp::Reverse((item.additions + item.deletions).min(CODE_LINES) + hazard)
     });
+    let attached: HashMap<ItemId, usize> = map
+        .stories
+        .iter()
+        .flat_map(|s| &s.steps)
+        .map(|step| {
+            let size = |&id: &ItemId| {
+                numbered_diff(&map.items[id], CODE_LINES).len() + line_cost(id) + 16
+            };
+            (step.item, step.attached.iter().map(size).sum())
+        })
+        .collect();
     let mut code: HashMap<ItemId, String> = HashMap::new();
     for id in by_weight {
         let text = numbered_diff(&map.items[id], CODE_LINES);
-        let cost = text.len() + line_cost(id);
+        let extra = attached.get(&id).copied().unwrap_or(0);
+        let cost = text.len() + line_cost(id) + extra;
         if used + cost <= max_bytes {
             used += cost;
             code.insert(id, text);
@@ -318,6 +356,10 @@ pub fn build_cluster_prompt(map: &ReviewMap, max_bytes: usize) -> String {
                 continue;
             }
             out.push_str(&item_line(&map.items[step.item], step.depth));
+            for &id in step.attached.iter().filter(|_| body.is_some()) {
+                out.push_str(&item_line(&map.items[id], step.depth + 1));
+                out.push_str(&numbered_diff(&map.items[id], CODE_LINES));
+            }
             out.push_str(body.map_or("", String::as_str));
         }
         if skipped > 0 {
@@ -610,7 +652,7 @@ pub fn parse_enrichment_json(
         let item_ids = stories
             .iter()
             .flat_map(|&s| &map.stories[s].steps)
-            .flat_map(|step| step.attached.iter().copied().chain([step.item]))
+            .flat_map(FlowStep::parts)
             .collect();
         concepts.push(AiConcept {
             title: raw.title,
@@ -624,14 +666,25 @@ pub fn parse_enrichment_json(
         bail!("AI response placed none of the stories");
     }
 
+    let shown_line = |item: &ReviewItem, line: Option<usize>| {
+        line.filter(|&n| item.diff_lines.iter().any(|l| l.new_line == Some(n)))
+    };
+    let key_steps = parsed
+        .key_steps
+        .into_iter()
+        .filter_map(|raw| {
+            let item = map.item(raw.item_id)?;
+            let line = shown_line(item, raw.line);
+            Some((item.id, KeyNote { line, why: raw.why }))
+        })
+        .collect();
+
     let mut risk_flags: HashMap<ItemId, Vec<RiskFlag>> = HashMap::new();
     for raw in parsed.risk_flags {
         let Some(item) = map.item(raw.item_id) else {
             continue;
         };
-        let line = raw
-            .line
-            .filter(|&n| item.diff_lines.iter().any(|l| l.new_line == Some(n)));
+        let line = shown_line(item, raw.line);
         risk_flags.entry(item.id).or_default().push(RiskFlag {
             line,
             severity: raw.severity,
@@ -643,6 +696,7 @@ pub fn parse_enrichment_json(
         backend: backend.to_string(),
         concepts,
         risk_flags,
+        key_steps,
     })
 }
 

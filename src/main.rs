@@ -4,6 +4,7 @@ mod define;
 mod flow;
 mod git;
 mod graph;
+mod key;
 mod lang;
 mod model;
 mod outline;
@@ -71,6 +72,10 @@ struct Cli {
     #[arg(long, requires = "dump")]
     code: bool,
 
+    /// Start with only the key changes, about a fifth of the code
+    #[arg(long)]
+    key: bool,
+
     /// Output the full analyzed review map as JSON
     #[arg(long)]
     json: bool,
@@ -102,10 +107,10 @@ fn main() -> Result<()> {
     }
 
     if cli.dump {
-        return print(&outline::render(&map, cli.code));
+        return print(&outline::render(&map, cli.code, cli.key));
     }
 
-    tui::run_tui(map, cli.ai.into(), &|spec| load(Some(spec.to_string()), false))
+    tui::run_tui(map, cli.ai.into(), cli.key, &|spec| load(Some(spec.to_string()), false))
 }
 
 /// Prints without panicking when the reader (`head`, `less`) closes the pipe early.
