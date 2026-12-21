@@ -802,6 +802,7 @@ fn test_write_entry() {
                 base_ref: None,
                 head_ref: None,
                 title: "test".into(),
+                description: None,
             },
             &[file],
             &AnalyzeOptions {

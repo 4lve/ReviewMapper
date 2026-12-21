@@ -127,7 +127,7 @@ pub fn highlight_plain_code_line(
     apply_horizontal_scroll(spans, h_scroll_chars)
 }
 
-fn apply_horizontal_scroll(spans: Vec<Span<'static>>, skip_chars: usize) -> Vec<Span<'static>> {
+pub fn apply_horizontal_scroll(spans: Vec<Span<'static>>, skip_chars: usize) -> Vec<Span<'static>> {
     if skip_chars == 0 {
         return spans;
     }

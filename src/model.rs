@@ -17,6 +17,8 @@ pub struct DiffTarget {
     /// `Some(<sha>)` means a git commit/ref.
     pub head_ref: Option<String>,
     pub title: String,
+    /// The author's own words: PR body or commit message body.
+    pub description: Option<String>,
 }
 
 /// Raw file-level change loaded from git.
@@ -127,6 +129,28 @@ impl Visibility {
     }
 }
 
+/// How a reference is written in source; decides which changed symbols it can possibly mean.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum RefQual {
+    /// `foo()`, `Foo`, `MAX`
+    Bare,
+    /// `self.foo()`, `Self::foo`
+    SelfType,
+    /// `receiver.foo()`: the receiver's last identifier, a hint at its type (may be empty)
+    Method(String),
+    /// `Foo::bar`, `module::bar` (last path segment before the name)
+    Path(String),
+}
+
+/// One reference to a named symbol at an exact file line.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct RefSite {
+    pub name: String,
+    pub qual: RefQual,
+    pub is_call: bool,
+    pub line: usize,
+}
+
 /// Extracted symbol from a single version (old or new) of a file.
 #[derive(Debug, Clone)]
 #[allow(dead_code)]
@@ -154,8 +178,8 @@ pub struct ExtractedSymbol {
     pub code_tokens: String,
     /// Normalized body text with whitespace collapsed (including comments).
     pub normalized_body: String,
-    /// Referenced identifiers (calls, types, paths) inside this symbol.
-    pub references: Vec<String>,
+    /// Referenced symbols (calls, types, constants, paths) in source order.
+    pub refs: Vec<RefSite>,
     /// Optional owning type name for impl methods (kept separate from caller-importance edges).
     pub impl_target_type: Option<String>,
     /// Whether this symbol lives inside a test module or has `#[test]` / `#[cfg(test)]`.
@@ -211,16 +235,6 @@ impl ImpactCategory {
             ImpactCategory::MechanicalRipple => "Mechanical & Ripples",
             ImpactCategory::Tests => "Tests",
             ImpactCategory::DocsAndConfig => "Docs & Config",
-        }
-    }
-
-    pub fn short_title(self) -> &'static str {
-        match self {
-            ImpactCategory::ApiAndTypes => "API",
-            ImpactCategory::CoreLogic => "Logic",
-            ImpactCategory::MechanicalRipple => "Ripple",
-            ImpactCategory::Tests => "Tests",
-            ImpactCategory::DocsAndConfig => "Docs",
         }
     }
 
@@ -303,12 +317,37 @@ pub struct BlastRadiusRef {
     pub crate_name: Option<String>,
 }
 
-/// Deterministic chapter computed from connected components of the change graph.
+/// What a story in the Flow view is made of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StoryKind {
+    /// Behavior read top-down from an entry point through its callees.
+    Behavior,
+    /// Several unrelated small edits folded together.
+    Small,
+    /// Tests that don't exercise any changed item directly.
+    Tests,
+    /// Imports, moves, renames, formatting, docs: safe to skim.
+    Mechanical,
+}
+
+/// One item placed in a story, indented by how deep in the call tree it is.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DeterministicChapter {
+pub struct FlowStep {
+    pub item: ItemId,
+    pub depth: usize,
+    /// The step that calls (or declares, for trait impls) this one.
+    pub parent: Option<ItemId>,
+    /// Small constants shown directly above the code that uses them.
+    pub attached: Vec<ItemId>,
+}
+
+/// A slice of the change that reads as one continuous piece of code, in execution order.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlowStory {
     pub title: String,
     pub subtitle: String,
-    pub item_ids: Vec<ItemId>,
+    pub kind: StoryKind,
+    pub steps: Vec<FlowStep>,
 }
 
 /// A changed semantic item in the review map.
@@ -353,8 +392,60 @@ pub struct ReviewItem {
     pub covering_tests: Vec<ItemId>,
     /// Unchanged call sites elsewhere in the repo referencing this symbol (at `head_ref`).
     pub unchanged_callers: Vec<BlastRadiusRef>,
+    /// Calls this function makes now but didn't before (modified functions only).
+    pub calls_added: Vec<String>,
+    /// Calls this function made before but no longer does.
+    pub calls_removed: Vec<String>,
     /// Rank in the guided reading order (0 = read first).
     pub reading_rank: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EdgeKind {
+    /// `from` calls or mentions `to`.
+    Uses,
+    /// `from` is a method of the type `to`.
+    Owner,
+    /// `from` used `to` before this change; `to` is now deleted.
+    Removed,
+    /// `from` is a trait method, `to` implements it.
+    Implements,
+}
+
+impl ReviewItem {
+    /// `Type::name` without generics or trait noise; what a programmer would call it in chat.
+    pub fn label(&self) -> String {
+        match self.kind {
+            SymbolKind::Method => {
+                let container = self.container.as_deref().unwrap_or("");
+                let ty = container.split_once(" for ").map_or(container, |(_, ty)| ty);
+                let ty = ty.split('<').next().unwrap_or(ty);
+                let ty = ty.rsplit("::").next().unwrap_or(ty).trim();
+                format!("{ty}::{}", self.name)
+            }
+            _ => self.name.clone(),
+        }
+    }
+
+    /// Whether code that uses this item, but wasn't touched, may need attention.
+    pub fn breaks_callers(&self) -> bool {
+        // A trait implementation can't break callers on its own; the trait's declaration does
+        let implements = self
+            .container
+            .as_deref()
+            .is_some_and(|c| c.contains(" for "));
+        !implements
+            && matches!(
+                self.change_kind,
+                ChangeKind::SignatureChanged | ChangeKind::Deleted
+            )
+    }
+
+    pub fn start_line(&self) -> usize {
+        self.new_line_range
+            .or(self.old_line_range)
+            .map_or(1, |(s, _)| s)
+    }
 }
 
 /// Edge in the change graph (`from` references/calls `to`).
@@ -363,7 +454,9 @@ pub struct GraphEdge {
     pub from: ItemId,
     pub to: ItemId,
     pub via_symbol: String,
-    pub is_container_link: bool,
+    pub kind: EdgeKind,
+    /// Lines in `from`'s file where the reference occurs (old file for `Removed` edges).
+    pub lines: Vec<usize>,
 }
 
 /// Structured AI enrichment attached on top of the deterministic ReviewMap.
@@ -424,7 +517,7 @@ pub struct ReviewMap {
     pub items: Vec<ReviewItem>,
     pub edges: Vec<GraphEdge>,
     /// Deterministic connected-component chapters (work with zero AI!).
-    pub deterministic_chapters: Vec<DeterministicChapter>,
+    pub stories: Vec<FlowStory>,
     /// Item IDs sorted in guided reading order.
     pub reading_order: Vec<ItemId>,
     pub stats: MapStats,

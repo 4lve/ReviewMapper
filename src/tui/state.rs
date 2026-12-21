@@ -1,16 +1,23 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use ratatui::widgets::ListState;
 
+use crate::define::{Definition, definitions_on_line};
 use crate::git::read_file_at_target;
-use crate::model::{AiEnrichment, BlastRadiusRef, DiffLineKind, ImpactCategory, ItemId, ReviewMap};
+use crate::model::{
+    AiEnrichment, BlastRadiusRef, DiffLineKind, FlowStep, ImpactCategory, ItemId, ReviewMap,
+    StoryKind,
+};
+use crate::outline::tree_prefixes_for;
 use crate::state_store::{load_cached_concepts, load_reviewed_items, save_reviewed_items};
+use crate::tui::doc::{Doc, DocLine, DocOptions, LinkIndex, diff_of};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupMode {
+    /// Call-ordered stories: read the change the way it runs.
+    Flow,
     Impact,
-    Chapters,
     Concepts,
     Crate,
     Files,
@@ -19,8 +26,8 @@ pub enum GroupMode {
 impl GroupMode {
     pub fn label(self) -> &'static str {
         match self {
-            GroupMode::Impact => "1:Impact",
-            GroupMode::Chapters => "2:Chapters",
+            GroupMode::Flow => "1:Flow",
+            GroupMode::Impact => "2:Impact",
             GroupMode::Concepts => "3:Concepts",
             GroupMode::Crate => "4:Crate",
             GroupMode::Files => "5:Files",
@@ -29,8 +36,8 @@ impl GroupMode {
 
     pub fn all() -> [GroupMode; 5] {
         [
+            GroupMode::Flow,
             GroupMode::Impact,
-            GroupMode::Chapters,
             GroupMode::Concepts,
             GroupMode::Crate,
             GroupMode::Files,
@@ -52,21 +59,24 @@ pub enum MapRow {
         key: String,
         title: String,
         subtitle: Option<String>,
-        item_ids: Vec<ItemId>,
+        steps: Vec<FlowStep>,
+        kind: StoryKind,
         reviewed_count: usize,
         collapsed: bool,
         concept_index: Option<usize>,
     },
     Item {
         id: ItemId,
+        /// Call-tree branches drawn before the name.
+        prefix: String,
     },
 }
 
 /// What the right-hand Code pane is currently showing.
 #[derive(Debug, Clone)]
 pub enum CodeViewTarget {
-    /// Focused symbol diff from the ReviewMap.
-    Item(ItemId),
+    /// The selected group as one continuous document (`AppState::doc`).
+    Story,
     /// Code-grounded overview card for an AI Concept header in `3:Concepts`.
     ConceptOverview(usize),
     /// Read-only revision-exact context view of an unchanged external blast-radius caller!
@@ -116,6 +126,16 @@ pub enum ModalState {
         selected: usize,
         list_state: ListState,
     },
+    /// Definitions of the names on the cursor line.
+    Peek {
+        definitions: Vec<Definition>,
+        index: usize,
+        scroll: usize,
+    },
+    /// The author's PR or commit description.
+    Description {
+        scroll: usize,
+    },
     HerdrSend {
         terminals: Vec<HerdrTerminal>,
         selected_terminal: usize,
@@ -124,6 +144,14 @@ pub enum ModalState {
         loading: bool,
         error: Option<String>,
     },
+}
+
+/// A line in the code pane, relative to its step so it survives re-layout.
+#[derive(Debug, Clone, Copy)]
+struct Place {
+    item: ItemId,
+    line: usize,
+    screen_row: usize,
 }
 
 pub struct AppState {
@@ -163,8 +191,20 @@ pub struct AppState {
 
     pub code_view: Option<CodeViewTarget>,
     pub code_scroll: usize,
-    pub back_stack: Vec<ItemId>,
-    pub forward_stack: Vec<ItemId>,
+    pub doc: Doc,
+    /// Group the document was built from.
+    doc_key: String,
+    /// Row of `doc` the reader is on.
+    pub cursor: usize,
+    /// Visible height of the code pane, as of the last frame.
+    pub code_height: usize,
+    pub links: LinkIndex,
+    folds: HashMap<ItemId, bool>,
+    /// Constants shown inside another step, mapped to that step.
+    attached_to: HashMap<ItemId, ItemId>,
+    story_index: HashMap<ItemId, usize>,
+    back_stack: Vec<Place>,
+    forward_stack: Vec<Place>,
 
     pub ai_drawer_open: bool,
     pub ai_input_active: bool,
@@ -190,13 +230,32 @@ impl AppState {
         let has_cached_ai = cached_ai.is_some();
         let mut collapsed_groups = HashSet::new();
 
-        // Auto-collapse noise groups on large diffs ONLY when non-noise items exist!
-        let has_non_noise = map.items.iter().any(|i| !i.category.is_noise());
-        if map.items.len() > 25 && has_non_noise {
+        // Skimmable stories start closed; on big changes the outline starts as a list of stories
+        let big = map.stories.iter().map(|s| s.steps.len()).sum::<usize>() > 120;
+        for (idx, story) in map.stories.iter().enumerate() {
+            let skim = matches!(story.kind, StoryKind::Mechanical | StoryKind::Tests);
+            if idx > 0 && (skim || big) {
+                collapsed_groups.insert(format!("flow:{idx}"));
+            }
+        }
+        if map.items.len() > 25 && map.items.iter().any(|i| !i.category.is_noise()) {
             collapsed_groups.insert(format!("cat:{}", ImpactCategory::MechanicalRipple.title()));
             collapsed_groups.insert(format!("cat:{}", ImpactCategory::DocsAndConfig.title()));
         }
 
+        let links = LinkIndex::new(&map);
+        let story_index = map
+            .stories
+            .iter()
+            .enumerate()
+            .flat_map(|(i, story)| story.steps.iter().map(move |s| (s.item, i)))
+            .collect();
+        let attached_to = map
+            .stories
+            .iter()
+            .flat_map(|s| &s.steps)
+            .flat_map(|s| s.attached.iter().map(|&a| (a, s.item)))
+            .collect();
         let restored_count = reviewed.len();
         let startup_msg = match (restored_count, &cached_ai) {
             (r, Some(ai)) if r > 0 => Some(format!(
@@ -208,6 +267,9 @@ impl AppState {
                 ai.chapters.len()
             )),
             (r, None) if r > 0 => Some(format!("Restored {r} reviewed items from cache")),
+            _ if map.target.description.is_some() => {
+                Some("Press [i] to read the author's description".into())
+            }
             _ => None,
         };
 
@@ -219,7 +281,7 @@ impl AppState {
             concepts_enabled: has_cached_ai,
             concept_focus: None,
             ai_status_msg: startup_msg,
-            group_mode: GroupMode::Impact,
+            group_mode: GroupMode::Flow,
             focus: FocusPane::Map,
             hide_noise: false,
             hide_tests: false,
@@ -241,6 +303,14 @@ impl AppState {
             map_list_state: ListState::default(),
             code_view: None,
             code_scroll: 0,
+            doc: Doc::default(),
+            doc_key: String::new(),
+            cursor: 0,
+            code_height: 40,
+            links,
+            folds: HashMap::new(),
+            attached_to,
+            story_index,
             back_stack: Vec::new(),
             forward_stack: Vec::new(),
             ai_drawer_open: false,
@@ -258,7 +328,7 @@ impl AppState {
         };
 
         state.rebuild_rows();
-        state.select_first_item();
+        state.select_row(0);
         state
     }
 
@@ -269,7 +339,7 @@ impl AppState {
             }
         }
         match &self.code_view {
-            Some(CodeViewTarget::Item(id)) => Some(*id),
+            Some(CodeViewTarget::Story) => self.step_at_cursor(),
             Some(CodeViewTarget::ExternalCaller { from_item, .. }) => Some(*from_item),
             Some(CodeViewTarget::ConceptOverview(ci)) => self
                 .ai
@@ -278,6 +348,24 @@ impl AppState {
                 .and_then(|ch| ch.item_ids.first().copied()),
             None => self.selected_map_item_id(),
         }
+    }
+
+    /// The step an item is shown in: itself, or the step a constant is attached to.
+    pub fn host_of(&self, id: ItemId) -> Option<ItemId> {
+        match self.group_mode {
+            GroupMode::Flow => Some(self.attached_to.get(&id).copied().unwrap_or(id)),
+            _ => Some(id),
+        }
+    }
+
+    /// Index of the story holding an item.
+    pub fn story_of(&self, id: ItemId) -> Option<usize> {
+        self.story_index.get(&id).copied()
+    }
+
+    /// The step the cursor is in, or the next one when it's on a heading.
+    fn step_at_cursor(&self) -> Option<ItemId> {
+        self.doc.rows.get(self.cursor..)?.iter().find_map(|r| r.step)
     }
 
     pub fn selected_concept_header(&self) -> Option<usize> {
@@ -289,31 +377,13 @@ impl AppState {
 
     pub fn selected_map_item_id(&self) -> Option<ItemId> {
         match self.rows.get(self.selected_row) {
-            Some(MapRow::Item { id }) => Some(*id),
+            Some(MapRow::Item { id, .. }) => Some(*id),
             _ => None,
         }
     }
 
-    /// Returns the subtitle/intent of the currently selected chapter or concept.
-    pub fn active_chapter_banner(&self) -> Option<(String, String)> {
-        if !matches!(self.group_mode, GroupMode::Chapters | GroupMode::Concepts) {
-            return None;
-        }
-        for idx in (0..=self.selected_row.min(self.rows.len().saturating_sub(1))).rev() {
-            if let Some(MapRow::GroupHeader {
-                title,
-                subtitle: Some(sub),
-                ..
-            }) = self.rows.get(idx)
-            {
-                return Some((title.clone(), sub.clone()));
-            }
-        }
-        None
-    }
-
     pub fn rebuild_rows(&mut self) {
-        let prev_selected_id = self.selected_map_item_id();
+        let previous = self.rows.get(self.selected_row).cloned();
         let query = self.search_query.trim().to_ascii_lowercase();
 
         let subgraph_set: Option<HashSet<ItemId>> = self.subgraph_focus.map(|center| {
@@ -411,52 +481,31 @@ impl AppState {
                         continue;
                     }
                     let key = format!("cat:{}", cat.title());
-                    self.push_group(&mut rows, key, cat.title().to_string(), None, ids, None);
+                    rows.extend(self.plain_group(key, cat.title().to_string(), None, ids, None));
                 }
             }
-            GroupMode::Chapters => {
-                // Deterministic AST/module chapters — always instant, zero AI required!
-                let visible_set: HashSet<ItemId> = visible_ids.iter().copied().collect();
-                let mut covered: HashSet<ItemId> = HashSet::new();
-
-                for (idx, chapter) in self.map.deterministic_chapters.iter().enumerate() {
-                    let ids: Vec<ItemId> = chapter
-                        .item_ids
+            GroupMode::Flow => {
+                let visible: HashSet<ItemId> = visible_ids.iter().copied().collect();
+                for (idx, story) in self.map.stories.iter().enumerate() {
+                    let steps: Vec<FlowStep> = story
+                        .steps
                         .iter()
-                        .copied()
-                        .filter(|id| visible_set.contains(id))
+                        .filter(|s| {
+                            visible.contains(&s.item)
+                                || s.attached.iter().any(|a| visible.contains(a))
+                        })
+                        .cloned()
                         .collect();
-                    if ids.is_empty() {
-                        continue;
+                    if !steps.is_empty() {
+                        rows.extend(self.group_rows(Group {
+                            key: format!("flow:{idx}"),
+                            title: format!("{}. {}", idx + 1, story.title),
+                            subtitle: Some(story.subtitle.clone()),
+                            steps,
+                            kind: story.kind,
+                            concept_index: None,
+                        }));
                     }
-                    for &id in &ids {
-                        covered.insert(id);
-                    }
-                    let key = format!("chap:det:{idx}");
-                    self.push_group(
-                        &mut rows,
-                        key,
-                        chapter.title.clone(),
-                        Some(chapter.subtitle.clone()),
-                        ids,
-                        None,
-                    );
-                }
-
-                let ungrouped: Vec<ItemId> = visible_ids
-                    .iter()
-                    .copied()
-                    .filter(|id| !covered.contains(id))
-                    .collect();
-                if !ungrouped.is_empty() {
-                    self.push_group(
-                        &mut rows,
-                        "chap:other".into(),
-                        "Tests, Ripples & Other".into(),
-                        None,
-                        ungrouped,
-                        None,
-                    );
                 }
             }
             GroupMode::Concepts => {
@@ -493,14 +542,11 @@ impl AppState {
                                     .collect();
                                 format!(" [builds on {}]", deps.join(", "))
                             };
-                            self.push_group(
-                                &mut rows,
-                                key,
+                            rows.extend(self.plain_group(key,
                                 format!("{}. {}", idx + 1, chapter.title),
                                 Some(format!("{}{dep_note}", chapter.intent)),
                                 ids,
-                                Some(idx),
-                            );
+                                Some(idx)));
                         }
 
                         if self.concept_focus.is_none() {
@@ -510,14 +556,11 @@ impl AppState {
                                 .filter(|id| !covered.contains(id))
                                 .collect();
                             if !ungrouped.is_empty() {
-                                self.push_group(
-                                    &mut rows,
-                                    "concept:other".into(),
+                                rows.extend(self.plain_group("concept:other".into(),
                                     "Other / Uncategorized".into(),
                                     Some("Standalone config/docs or unclustered items".into()),
                                     ungrouped,
-                                    None,
-                                );
+                                    None));
                             }
                         }
                     }
@@ -533,7 +576,7 @@ impl AppState {
                 }
                 for (crate_name, ids) in by_crate {
                     let key = format!("crate:{crate_name}");
-                    self.push_group(&mut rows, key, crate_name, None, ids, None);
+                    rows.extend(self.plain_group(key, crate_name, None, ids, None));
                 }
             }
             GroupMode::Files => {
@@ -544,137 +587,206 @@ impl AppState {
                         .or_default()
                         .push(id);
                 }
-                for (path, ids) in by_file {
+                for (path, mut ids) in by_file {
+                    ids.sort_by_key(|&id| self.map.items[id].start_line());
                     let key = format!("file:{path}");
-                    self.push_group(&mut rows, key, path, None, ids, None);
+                    rows.extend(self.plain_group(key, path, None, ids, None));
                 }
             }
         }
 
         self.rows = rows;
+        self.doc_key.clear();
 
         if self.rows.is_empty() {
             self.selected_row = 0;
             self.map_list_state.select(None);
             *self.map_list_state.offset_mut() = 0;
-        } else if let Some(prev_id) = prev_selected_id {
-            if let Some(pos) = self
-                .rows
-                .iter()
-                .position(|r| matches!(r, MapRow::Item { id } if *id == prev_id))
-            {
-                self.selected_row = pos;
-                if self.map_list_state.offset() >= self.rows.len() {
-                    *self.map_list_state.offset_mut() = 0;
-                }
-            } else {
-                // Previous item was filtered out: jump to the first visible Item so Code pane syncs immediately!
-                let first_item = self
-                    .rows
-                    .iter()
-                    .position(|r| matches!(r, MapRow::Item { .. }))
-                    .unwrap_or(0);
-                self.selected_row = first_item;
-                *self.map_list_state.offset_mut() = 0;
-            }
-            self.map_list_state.select(Some(self.selected_row));
-        } else {
-            let first_item = self
-                .rows
-                .iter()
-                .position(|r| matches!(r, MapRow::Item { .. }))
-                .unwrap_or(0);
-            self.selected_row = first_item;
-            *self.map_list_state.offset_mut() = 0;
-            self.map_list_state.select(Some(self.selected_row));
+            self.code_view = None;
+            self.dirty = true;
+            return;
         }
-
+        let same_row = previous.and_then(|prev| {
+            self.rows.iter().position(|r| match (r, &prev) {
+                (MapRow::Item { id: a, .. }, MapRow::Item { id: b, .. }) => a == b,
+                (MapRow::GroupHeader { key: a, .. }, MapRow::GroupHeader { key: b, .. }) => a == b,
+                _ => false,
+            })
+        });
+        let kept = same_row.is_some();
+        let row = same_row.unwrap_or_else(|| {
+            let first_item = |r: &MapRow| matches!(r, MapRow::Item { .. });
+            self.rows.iter().position(first_item).unwrap_or(0)
+        });
+        if !kept || self.map_list_state.offset() >= self.rows.len() {
+            *self.map_list_state.offset_mut() = 0;
+        }
+        self.selected_row = row;
+        self.map_list_state.select(Some(row));
+        if kept && matches!(self.code_view, Some(CodeViewTarget::ExternalCaller { .. })) {
+            self.dirty = true;
+            return;
+        }
         self.sync_code_view_to_selection();
+    }
+
+    /// Shows the selected row's group in the code pane, scrolled to the selected step.
+    fn sync_code_view_to_selection(&mut self) {
+        self.dirty = true;
+        if let Some(MapRow::GroupHeader {
+            concept_index: Some(ci),
+            ..
+        }) = self.rows.get(self.selected_row)
+        {
+            let shown = Some(*ci);
+            let current = match self.code_view {
+                Some(CodeViewTarget::ConceptOverview(c)) => Some(c),
+                _ => None,
+            };
+            if current != shown {
+                self.code_view = shown.map(CodeViewTarget::ConceptOverview);
+                self.code_scroll = 0;
+                self.code_h_scroll = 0;
+            }
+            return;
+        }
+        self.refresh_doc();
+        self.code_view = Some(CodeViewTarget::Story);
+        let target = self
+            .selected_map_item_id()
+            .and_then(|id| self.doc.header_of.get(&id).copied());
+        self.cursor = target.unwrap_or(0);
+        // The first step keeps the story's heading in view
+        let first = self.doc.rows.iter().position(|r| r.step.is_some());
+        self.code_scroll = if target == first { 0 } else { self.cursor };
+        self.code_h_scroll = 0;
+    }
+
+    /// Rebuilds the document when the selected group (or anything shown in it) changed.
+    fn refresh_doc(&mut self) {
+        let header = self.rows[..=self.selected_row]
+            .iter()
+            .rev()
+            .find(|r| matches!(r, MapRow::GroupHeader { .. }));
+        let Some(MapRow::GroupHeader {
+            key,
+            title,
+            subtitle,
+            steps,
+            ..
+        }) = header
+        else {
+            return;
+        };
+        if *key == self.doc_key {
+            return;
+        }
+        let risk = |id: ItemId| {
+            let flag = self.ai.as_ref()?.risk_flags.get(&id)?;
+            Some(format!("AI: {}", flag.reason))
+        };
+        self.doc = Doc::build(
+            &self.map,
+            steps,
+            &DocOptions {
+                title,
+                subtitle: subtitle.as_deref(),
+                full: self.expand_full_symbol,
+                reviewed: &self.reviewed,
+                folds: &self.folds,
+                risk: &risk,
+            },
+        );
+        self.doc_key = key.clone();
+    }
+
+    /// Rebuilds the document in place, keeping the cursor on the same code.
+    fn rebuild_doc(&mut self) {
+        let step = self.doc.rows.get(self.cursor).and_then(|r| r.step);
+        let line = self.cursor_file_line();
+        let offset = self.cursor.saturating_sub(self.code_scroll);
+        self.doc_key.clear();
+        self.refresh_doc();
+        let header = step.and_then(|id| self.doc.header_of.get(&id).copied());
+        let same_line = line.and_then(|target| {
+            (0..self.doc.rows.len()).find(|&i| {
+                self.doc.rows[i].step == step && self.file_line_of(i).is_some_and(|l| l >= target)
+            })
+        });
+        self.cursor = same_line
+            .or(header)
+            .unwrap_or(0)
+            .min(self.doc.rows.len().saturating_sub(1));
+        self.code_scroll = self.cursor.saturating_sub(offset);
         self.dirty = true;
     }
 
-    fn sync_code_view_to_selection(&mut self) {
-        match self.rows.get(self.selected_row) {
-            Some(MapRow::Item { id }) => {
-                let needs_update = match &self.code_view {
-                    Some(CodeViewTarget::Item(cur)) => *cur != *id,
-                    Some(CodeViewTarget::ExternalCaller { .. }) => false,
-                    Some(CodeViewTarget::ConceptOverview(_)) | None => true,
-                };
-                if needs_update {
-                    self.code_view = Some(CodeViewTarget::Item(*id));
-                    self.code_scroll = 0;
-                    self.code_h_scroll = 0;
-                }
-            }
-            Some(MapRow::GroupHeader {
-                concept_index: Some(ci),
-                ..
-            }) => {
-                let needs_update = !matches!(self.code_view, Some(CodeViewTarget::ConceptOverview(cur)) if cur == *ci);
-                if needs_update {
-                    self.code_view = Some(CodeViewTarget::ConceptOverview(*ci));
-                    self.code_scroll = 0;
-                    self.code_h_scroll = 0;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn push_group(
+    fn plain_group(
         &self,
-        rows: &mut Vec<MapRow>,
         key: String,
         title: String,
         subtitle: Option<String>,
         ids: Vec<ItemId>,
         concept_index: Option<usize>,
-    ) {
-        let collapsed = self.collapsed_groups.contains(&key);
-        let reviewed_count = ids.iter().filter(|id| self.reviewed.contains(id)).count();
-        rows.push(MapRow::GroupHeader {
+    ) -> Vec<MapRow> {
+        let steps = ids.into_iter().map(|item| FlowStep {
+            item,
+            depth: 0,
+            parent: None,
+            attached: Vec::new(),
+        });
+        self.group_rows(Group {
             key,
             title,
             subtitle,
-            item_ids: ids.clone(),
-            reviewed_count,
-            collapsed,
+            steps: steps.collect(),
+            kind: StoryKind::Behavior,
             concept_index,
-        });
-        if !collapsed {
-            for id in ids {
-                rows.push(MapRow::Item { id });
-            }
-        }
+        })
     }
 
-    pub fn select_first_item(&mut self) {
-        if let Some(pos) = self
-            .rows
-            .iter()
-            .position(|r| matches!(r, MapRow::Item { .. }))
-        {
-            self.selected_row = pos;
-            self.map_list_state.select(Some(pos));
-            if let MapRow::Item { id } = self.rows[pos] {
-                self.code_view = Some(CodeViewTarget::Item(id));
-                self.code_scroll = 0;
-                self.code_h_scroll = 0;
-            }
+    fn group_rows(&self, group: Group) -> Vec<MapRow> {
+        let collapsed = self.collapsed_groups.contains(&group.key);
+        let depths: Vec<usize> = group.steps.iter().map(|s| s.depth).collect();
+        let items: Vec<MapRow> = if collapsed {
+            Vec::new()
+        } else {
+            tree_prefixes_for(&depths)
+                .into_iter()
+                .zip(&group.steps)
+                .map(|(prefix, s)| MapRow::Item { id: s.item, prefix })
+                .collect()
+        };
+        let done = |s: &&FlowStep| self.reviewed.contains(&s.item);
+        let mut rows = vec![MapRow::GroupHeader {
+            key: group.key,
+            title: group.title,
+            subtitle: group.subtitle,
+            reviewed_count: group.steps.iter().filter(done).count(),
+            steps: group.steps,
+            kind: group.kind,
+            collapsed,
+            concept_index: group.concept_index,
+        }];
+        rows.extend(items);
+        rows
+    }
+
+    pub fn select_row(&mut self, row: usize) {
+        if self.rows.is_empty() {
+            return;
         }
+        self.selected_row = row.min(self.rows.len() - 1);
+        self.map_list_state.select(Some(self.selected_row));
+        self.sync_code_view_to_selection();
     }
 
     pub fn move_selection(&mut self, delta: isize) {
         if self.rows.is_empty() {
             return;
         }
-        let max_idx = self.rows.len().saturating_sub(1) as isize;
-        let next = (self.selected_row as isize + delta).clamp(0, max_idx) as usize;
-        self.selected_row = next;
-        self.map_list_state.select(Some(next));
-        self.sync_code_view_to_selection();
-        self.dirty = true;
+        let next = self.selected_row.saturating_add_signed(delta);
+        self.select_row(next);
     }
 
     /// Jumps to the previous (`delta < 0`) or next (`delta > 0`) group header (`{` / `}`).
@@ -682,26 +794,33 @@ impl AppState {
         if self.rows.is_empty() {
             return;
         }
-        if forward {
-            for idx in (self.selected_row + 1)..self.rows.len() {
-                if matches!(self.rows[idx], MapRow::GroupHeader { .. }) {
-                    self.selected_row = idx;
-                    self.map_list_state.select(Some(idx));
-                    self.sync_code_view_to_selection();
-                    self.dirty = true;
-                    return;
-                }
-            }
+        let is_header = |i: &usize| matches!(self.rows[*i], MapRow::GroupHeader { .. });
+        let target = if forward {
+            (self.selected_row + 1..self.rows.len()).find(is_header)
         } else {
-            for idx in (0..self.selected_row).rev() {
-                if matches!(self.rows[idx], MapRow::GroupHeader { .. }) {
-                    self.selected_row = idx;
-                    self.map_list_state.select(Some(idx));
-                    self.sync_code_view_to_selection();
-                    self.dirty = true;
-                    return;
-                }
-            }
+            (0..self.selected_row).rev().find(is_header)
+        };
+        if let Some(row) = target {
+            self.select_row(row);
+        }
+    }
+
+    /// Moves to the next or previous step of the story, from either pane.
+    pub fn jump_step(&mut self, forward: bool) {
+        if self.focus != FocusPane::Code {
+            self.move_selection(if forward { 1 } else { -1 });
+            return;
+        }
+        let is_header = |i: &usize| matches!(self.doc.rows[*i].line, DocLine::Header);
+        let target = if forward {
+            (self.cursor + 1..self.doc.rows.len()).find(is_header)
+        } else {
+            (0..self.cursor.min(self.doc.rows.len())).rev().find(is_header)
+        };
+        if let Some(row) = target {
+            self.cursor = row;
+            self.code_scroll = row;
+            self.select_cursor_step();
         }
     }
 
@@ -733,6 +852,11 @@ impl AppState {
             for (k, _) in keys {
                 self.collapsed_groups.insert(k);
             }
+            // Stay on the group being read rather than losing the place
+            let header = (0..=self.selected_row)
+                .rev()
+                .find(|&i| matches!(self.rows[i], MapRow::GroupHeader { .. }));
+            self.selected_row = header.unwrap_or(0);
             self.status_toast = Some("Collapsed all groups (press [c] again to expand)".into());
         } else {
             for (k, _) in keys {
@@ -746,16 +870,10 @@ impl AppState {
     pub fn jump_to_top(&mut self) {
         match self.focus {
             FocusPane::Map => {
-                if !self.rows.is_empty() {
-                    self.selected_row = 0;
-                    *self.map_list_state.offset_mut() = 0;
-                    self.map_list_state.select(Some(0));
-                    self.sync_code_view_to_selection();
-                }
+                *self.map_list_state.offset_mut() = 0;
+                self.select_row(0);
             }
-            FocusPane::Code => {
-                self.code_scroll = 0;
-            }
+            FocusPane::Code => self.scroll_code(-1_000_000),
             FocusPane::AiDrawer => {
                 self.qa_follow_tail = false;
                 self.qa_scroll = 0;
@@ -767,12 +885,7 @@ impl AppState {
     pub fn jump_to_bottom(&mut self) {
         match self.focus {
             FocusPane::Map => {
-                if !self.rows.is_empty() {
-                    let last = self.rows.len() - 1;
-                    self.selected_row = last;
-                    self.map_list_state.select(Some(last));
-                    self.sync_code_view_to_selection();
-                }
+                self.select_row(usize::MAX);
             }
             FocusPane::Code => {
                 self.scroll_code(1_000_000);
@@ -787,12 +900,16 @@ impl AppState {
     /// Bulk-marks an entire group header as reviewed (or unreviewed if all are already reviewed).
     pub fn bulk_toggle_group_reviewed(&mut self) {
         let Some(MapRow::GroupHeader {
-            title, item_ids, ..
+            title, steps, ..
         }) = self.rows.get(self.selected_row).cloned()
         else {
             self.status_toast = Some("Move cursor onto a group header to bulk-mark with [M]".into());
             return;
         };
+        let item_ids: Vec<ItemId> = steps
+            .iter()
+            .flat_map(|s| s.attached.iter().copied().chain([s.item]))
+            .collect();
         let all_done = item_ids.iter().all(|id| self.reviewed.contains(id));
         if all_done {
             for id in &item_ids {
@@ -822,9 +939,19 @@ impl AppState {
             self.reviewed.insert(id);
             true
         };
+        let attached = self.attached_to.iter().filter(|(_, host)| **host == id);
+        for (&part, _) in attached {
+            if now_reviewed {
+                self.reviewed.insert(part);
+            } else {
+                self.reviewed.remove(&part);
+            }
+        }
+        self.folds.remove(&id);
         save_reviewed_items(&self.map, &self.reviewed);
 
         let disappeared = self.unreviewed_only && now_reviewed;
+        self.select_item_row(id);
         self.rebuild_rows();
 
         if advance_next {
@@ -846,13 +973,9 @@ impl AppState {
         let len = self.rows.len();
         for offset in 0..len {
             let idx = (start_idx + offset) % len;
-            if let MapRow::Item { id } = self.rows[idx] {
+            if let MapRow::Item { id, .. } = self.rows[idx] {
                 if !self.reviewed.contains(&id) {
-                    self.selected_row = idx;
-                    self.map_list_state.select(Some(idx));
-                    self.code_view = Some(CodeViewTarget::Item(id));
-                    self.code_scroll = 0;
-                    self.code_h_scroll = 0;
+                    self.select_row(idx);
                     return;
                 }
             }
@@ -870,13 +993,17 @@ impl AppState {
 
     pub fn jump_to_item(&mut self, target_id: ItemId, record_history: bool) {
         if record_history {
-            if let Some(cur) = self.current_item_id() {
-                if cur != target_id {
-                    self.back_stack.push(cur);
-                    self.forward_stack.clear();
-                }
+            if let Some(place) = self.current_place().filter(|p| p.item != target_id) {
+                self.back_stack.push(place);
+                self.forward_stack.clear();
             }
         }
+
+        // Constants live inside the step that uses them
+        let target_id = match self.attached_to.get(&target_id) {
+            Some(&host) if self.group_mode == GroupMode::Flow => host,
+            _ => target_id,
+        };
 
         // If target is hidden by a filter or collapsed group (in ANY mode, including Chapters!),
         // clear the blocking constraint so Map & Code stay 100% synchronized.
@@ -906,7 +1033,7 @@ impl AppState {
                 && !self
                     .rows
                     .iter()
-                    .any(|r| matches!(r, MapRow::Item { id } if *id == target_id))
+                    .any(|r| matches!(r, MapRow::Item { id, .. } if *id == target_id))
             {
                 self.concept_focus = None;
                 need_rebuild = true;
@@ -915,20 +1042,26 @@ impl AppState {
                 && !self
                     .rows
                     .iter()
-                    .any(|r| matches!(r, MapRow::Item { id } if *id == target_id))
+                    .any(|r| matches!(r, MapRow::Item { id, .. } if *id == target_id))
             {
                 self.subgraph_focus = None;
                 need_rebuild = true;
             }
-            // Expand all collapsed groups if target isn't currently visible
-            if !self
-                .rows
-                .iter()
-                .any(|r| matches!(r, MapRow::Item { id } if *id == target_id))
-                && !self.collapsed_groups.is_empty()
-            {
-                self.collapsed_groups.clear();
+            // Open just the group holding the target
+            let holder = self.rows.iter().find_map(|r| match r {
+                MapRow::GroupHeader {
+                    key,
+                    steps,
+                    collapsed: true,
+                    ..
+                } if steps.iter().any(|s| s.item == target_id) => Some(key.clone()),
+                _ => None,
+            });
+            if let Some(key) = holder {
+                self.collapsed_groups.remove(&key);
                 need_rebuild = true;
+            } else if need_rebuild {
+                self.collapsed_groups.clear();
             }
         }
 
@@ -939,40 +1072,53 @@ impl AppState {
         if let Some(pos) = self
             .rows
             .iter()
-            .position(|r| matches!(r, MapRow::Item { id } if *id == target_id))
+            .position(|r| matches!(r, MapRow::Item { id, .. } if *id == target_id))
         {
-            self.selected_row = pos;
-            self.map_list_state.select(Some(pos));
+            self.select_row(pos);
         }
-        self.code_view = Some(CodeViewTarget::Item(target_id));
-        self.code_scroll = 0;
-        self.code_h_scroll = 0;
         self.dirty = true;
     }
 
     pub fn navigate_back(&mut self) {
         if let Some(CodeViewTarget::ExternalCaller { from_item, .. }) = &self.code_view {
             let id = *from_item;
-            self.code_view = Some(CodeViewTarget::Item(id));
-            self.code_scroll = 0;
-            self.code_h_scroll = 0;
-            self.dirty = true;
+            self.jump_to_item(id, false);
             return;
         }
-        if let Some(prev_id) = self.back_stack.pop() {
-            if let Some(cur) = self.current_item_id() {
-                self.forward_stack.push(cur);
-            }
-            self.jump_to_item(prev_id, false);
+        if let Some(place) = self.back_stack.pop() {
+            self.forward_stack.extend(self.current_place());
+            self.return_to(place);
         }
     }
 
     pub fn navigate_forward(&mut self) {
-        if let Some(next_id) = self.forward_stack.pop() {
-            if let Some(cur) = self.current_item_id() {
-                self.back_stack.push(cur);
-            }
-            self.jump_to_item(next_id, false);
+        if let Some(place) = self.forward_stack.pop() {
+            self.back_stack.extend(self.current_place());
+            self.return_to(place);
+        }
+    }
+
+    fn current_place(&self) -> Option<Place> {
+        let item = self.current_item_id()?;
+        let header = self.doc.header_of.get(&item).copied();
+        Some(Place {
+            item,
+            line: self.cursor.saturating_sub(header.unwrap_or(self.cursor)),
+            screen_row: self.cursor.saturating_sub(self.code_scroll),
+        })
+    }
+
+    /// Puts the cursor back on the line that was left, at the same height on screen.
+    fn return_to(&mut self, place: Place) {
+        self.jump_to_item(place.item, false);
+        let Some(&header) = self.doc.header_of.get(&place.item) else {
+            return;
+        };
+        let row = header + place.line;
+        // Folding or a different view may have shortened the step since
+        if self.doc.rows.get(row).is_some_and(|r| r.step == Some(place.item)) {
+            self.cursor = row;
+            self.code_scroll = row.saturating_sub(place.screen_row);
         }
     }
 
@@ -1078,19 +1224,17 @@ impl AppState {
         self.rebuild_rows();
     }
 
+    /// Moves the cursor in a story, or scrolls the other code views.
     pub fn scroll_code(&mut self, delta: isize) {
+        self.dirty = true;
         let max_lines = match &self.code_view {
-            Some(CodeViewTarget::Item(id)) => self
-                .map
-                .item(*id)
-                .map(|i| {
-                    if self.expand_full_symbol {
-                        i.full_diff_lines.len()
-                    } else {
-                        i.diff_lines.len()
-                    }
-                })
-                .unwrap_or(0),
+            Some(CodeViewTarget::Story) => {
+                let last = self.doc.rows.len().saturating_sub(1);
+                self.cursor = self.cursor.saturating_add_signed(delta).min(last);
+                self.keep_cursor_visible(delta < 0);
+                self.select_cursor_step();
+                return;
+            }
             Some(CodeViewTarget::ConceptOverview(ci)) => self
                 .ai
                 .as_ref()
@@ -1100,9 +1244,108 @@ impl AppState {
             Some(CodeViewTarget::ExternalCaller { lines, .. }) => lines.len(),
             None => 0,
         };
-        let max_scroll = max_lines.saturating_sub(3) as isize;
-        self.code_scroll = (self.code_scroll as isize + delta).clamp(0, max_scroll) as usize;
+        let max_scroll = max_lines.saturating_sub(3);
+        self.code_scroll = self.code_scroll.saturating_add_signed(delta).min(max_scroll);
+    }
+
+    fn keep_cursor_visible(&mut self, moving_up: bool) {
+        let margin = 4.min(self.code_height / 4);
+        let lowest_top = (self.cursor + margin + 1).saturating_sub(self.code_height);
+        // A step just jumped to sits at the very top; don't pull it down until moving up
+        let above = if moving_up { margin } else { 0 };
+        let highest_top = self.cursor.saturating_sub(above);
+        self.code_scroll = self
+            .code_scroll
+            .clamp(lowest_top.min(highest_top), highest_top);
+    }
+
+    /// Highlights the outline row of the step under the cursor, without moving the document.
+    fn select_cursor_step(&mut self) {
+        if let Some(id) = self.step_at_cursor() {
+            self.select_item_row(id);
+        }
+    }
+
+    fn select_item_row(&mut self, target: ItemId) {
+        let row = self
+            .rows
+            .iter()
+            .position(|r| matches!(r, MapRow::Item { id, .. } if *id == target));
+        if let Some(row) = row {
+            self.selected_row = row;
+            self.map_list_state.select(Some(row));
+        }
         self.dirty = true;
+    }
+
+    /// Opens or closes the step under the cursor.
+    pub fn toggle_fold(&mut self) {
+        let Some(id) = self.doc.rows.get(self.cursor).and_then(|r| r.step) else {
+            return;
+        };
+        let folded = self
+            .doc
+            .rows
+            .iter()
+            .any(|r| r.step == Some(id) && matches!(r.line, DocLine::Folded(_)));
+        self.folds.insert(id, !folded);
+        if let Some(&header) = self.doc.header_of.get(&id) {
+            self.cursor = header;
+            self.code_scroll = self.code_scroll.min(header);
+        }
+        self.rebuild_doc();
+    }
+
+    pub fn toggle_full_context(&mut self) {
+        self.expand_full_symbol = !self.expand_full_symbol;
+        if matches!(self.code_view, Some(CodeViewTarget::Story)) {
+            self.rebuild_doc();
+        }
+    }
+
+    /// Enter in the code pane: folds on headings, otherwise looks up what the line refers to.
+    pub fn activate_cursor(&mut self) {
+        if !matches!(self.code_view, Some(CodeViewTarget::Story)) {
+            return;
+        }
+        match self.doc.rows.get(self.cursor).map(|r| &r.line) {
+            Some(DocLine::Header | DocLine::Folded(_)) => self.toggle_fold(),
+            Some(&DocLine::Code { item, index }) => self.peek(item, index),
+            _ => {}
+        }
+    }
+
+    fn peek(&mut self, item: ItemId, index: usize) {
+        let context = &self.map.items[item];
+        let line = &diff_of(context, self.expand_full_symbol)[index];
+        let linked = self.links.on(item, line);
+        let definitions = definitions_on_line(&self.map, context, &line.text, linked);
+        if definitions.is_empty() {
+            self.status_toast = Some("Nothing on this line is defined in this repository".into());
+        } else {
+            self.modal = ModalState::Peek {
+                definitions,
+                index: 0,
+                scroll: 0,
+            };
+        }
+        self.dirty = true;
+    }
+
+    /// File line under the cursor in the new version (old version for removed lines).
+    pub fn cursor_file_line(&self) -> Option<usize> {
+        self.file_line_of(self.cursor)
+    }
+
+    fn file_line_of(&self, row: usize) -> Option<usize> {
+        match self.doc.rows.get(row)?.line {
+            DocLine::Code { item, index } => {
+                let item = &self.map.items[item];
+                let line = diff_of(item, self.expand_full_symbol).get(index)?;
+                line.new_line.or(line.old_line)
+            }
+            _ => None,
+        }
     }
 
     pub fn pan_code_horizontal(&mut self, delta: isize) {
@@ -1141,6 +1384,15 @@ impl AppState {
         }
         self.dirty = true;
     }
+}
+
+struct Group {
+    key: String,
+    title: String,
+    subtitle: Option<String>,
+    steps: Vec<FlowStep>,
+    kind: StoryKind,
+    concept_index: Option<usize>,
 }
 
 fn read_context_lines_at_target(
@@ -1201,6 +1453,7 @@ pub fn gamma() -> u32 { 3 }
                 base_ref: None,
                 head_ref: None,
                 title: "test".into(),
+                description: None,
             },
             &[file],
             &AnalyzeOptions {
@@ -1214,6 +1467,7 @@ pub fn gamma() -> u32 { 3 }
         app.rebuild_rows();
 
         let mut visited = Vec::new();
+        app.move_selection(1); // from the story heading onto its first step
         for _ in 0..3 {
             let cur = app.current_item_id().expect("expected unreviewed item");
             // Map selection and Code pane must stay in sync

@@ -1,9 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use tree_sitter::{Node, Parser};
 
 use crate::lang::{LanguageAdapter, normalize_whitespace};
-use crate::model::{ExtractedSymbol, SymbolKind, Visibility};
+use crate::model::{ExtractedSymbol, RefQual, RefSite, SymbolKind, Visibility};
 
 pub struct RustAdapter;
 
@@ -36,6 +36,7 @@ impl LanguageAdapter for RustAdapter {
 
         let file_is_test = path.contains("/tests/")
             || path.starts_with("tests/")
+            || path.ends_with("/tests.rs")
             || path.ends_with("_test.rs")
             || path.ends_with("_tests.rs");
 
@@ -186,7 +187,7 @@ impl<'a> ExtractCtx<'a> {
                 source: raw.to_string(),
                 code_tokens,
                 normalized_body: normalize_whitespace(raw),
-                references: Vec::new(),
+                refs: Vec::new(),
                 impl_target_type: None,
                 is_test: in_test,
             });
@@ -546,7 +547,7 @@ impl<'a> ExtractCtx<'a> {
                         source: header_src.to_string(),
                         code_tokens: sig_tokens,
                         normalized_body: normalize_whitespace(header_src),
-                        references: refs,
+                        refs,
                         impl_target_type: None,
                         is_test: in_test,
                     });
@@ -629,11 +630,7 @@ impl<'a> ExtractCtx<'a> {
                     let header_src = self.source[start_byte..header_end_byte].trim_end();
                     let local_key = self.unique_key(format!("impl::{container}"));
                     let sig_tokens = extract_code_tokens(node, self.source, Some(body_node.id()));
-                    let mut refs = collect_references(node, self.source, Some(body_node.id()));
-                    if !is_noisy_ident(&type_simple) {
-                        refs.push(type_simple.clone());
-                    }
-                    dedup_vec(&mut refs);
+                    let refs = collect_references(node, self.source, Some(body_node.id()));
 
                     self.symbols.push(ExtractedSymbol {
                         local_key,
@@ -648,7 +645,7 @@ impl<'a> ExtractCtx<'a> {
                         source: header_src.to_string(),
                         code_tokens: sig_tokens,
                         normalized_body: normalize_whitespace(header_src),
-                        references: refs,
+                        refs,
                         impl_target_type: Some(type_simple.clone()),
                         is_test: in_test,
                     });
@@ -728,7 +725,7 @@ impl<'a> ExtractCtx<'a> {
                     source: header_src.to_string(),
                     code_tokens: sig_tokens,
                     normalized_body: normalize_whitespace(header_src),
-                    references: Vec::new(),
+                    refs: Vec::new(),
                     impl_target_type: None,
                     is_test: mod_is_test,
                 });
@@ -788,9 +785,7 @@ impl<'a> ExtractCtx<'a> {
         };
         let local_key = self.unique_key(base_key);
 
-        let mut references = collect_references(node, self.source, None);
-        references.retain(|r| r != &name);
-        dedup_vec(&mut references);
+        let refs = collect_references(node, self.source, None);
 
         self.symbols.push(ExtractedSymbol {
             local_key,
@@ -805,7 +800,7 @@ impl<'a> ExtractCtx<'a> {
             source: raw.to_string(),
             code_tokens,
             normalized_body: normalize_whitespace(raw),
-            references,
+            refs,
             impl_target_type: impl_target_type.map(str::to_string),
             is_test,
         });
@@ -863,9 +858,7 @@ impl<'a> ExtractCtx<'a> {
             }
         };
 
-        let mut references = collect_references(node, self.source, None);
-        references.retain(|r| r != &name);
-        dedup_vec(&mut references);
+        let refs = collect_references(node, self.source, None);
 
         self.symbols.push(ExtractedSymbol {
             local_key,
@@ -880,7 +873,7 @@ impl<'a> ExtractCtx<'a> {
             source: raw.to_string(),
             code_tokens,
             normalized_body: normalize_whitespace(raw),
-            references,
+            refs,
             impl_target_type: impl_target_type.map(str::to_string),
             is_test,
         });
@@ -1026,100 +1019,205 @@ fn first_macro_arg_ident(node: Node, source: &str) -> Option<String> {
     None
 }
 
-/// Collects meaningful referenced symbol names (calls, types, associated-fn receiver types, paths)
-/// from an AST subtree.
-fn collect_references(root: Node, source: &str, skip_node_id: Option<usize>) -> Vec<String> {
-    let mut refs = Vec::new();
+/// Collects references (calls, types, constants, paths) from an AST subtree in source order,
+/// remembering how each was qualified so the graph can tell `Foo::new` from `Bar::new`.
+fn collect_references(root: Node, source: &str, skip_node_id: Option<usize>) -> Vec<RefSite> {
+    let mut out = RefCollector {
+        source,
+        sites: Vec::new(),
+    };
     let mut stack = vec![root];
 
     while let Some(node) = stack.pop() {
         if Some(node.id()) == skip_node_id {
             continue;
         }
-
+        let mut descend: Vec<Node> = Vec::new();
         match node.kind() {
-            "type_identifier" => {
-                let text = &source[node.byte_range()];
-                if is_meaningful_ident(text) {
-                    refs.push(text.to_string());
+            "attribute_item" | "inner_attribute_item" | "line_comment" | "block_comment" => {}
+            "type_identifier" => out.push(node, RefQual::Bare, false),
+            // Locals can't be told apart from globals by name, except by the constant convention
+            "identifier" => {
+                if is_const_name(out.text(node)) {
+                    out.push(node, RefQual::Bare, false);
                 }
             }
+            "scoped_identifier" => descend.extend(out.scoped(node, false)),
             "call_expression" => {
-                if let Some(func) = node.child_by_field_name("function") {
-                    for name in extract_callee_names(func, source) {
-                        if is_meaningful_ident(&name) {
-                            refs.push(name);
+                let mut func = node.child_by_field_name("function");
+                if let Some(f) = func.filter(|f| f.kind() == "generic_function") {
+                    descend.extend(f.child_by_field_name("type_arguments"));
+                    func = f.child_by_field_name("function");
+                }
+                if let Some(f) = func {
+                    match f.kind() {
+                        "identifier" => out.push(f, RefQual::Bare, true),
+                        "scoped_identifier" => descend.extend(out.scoped(f, true)),
+                        "field_expression" => {
+                            let value = f.child_by_field_name("value");
+                            let qual = if value.is_some_and(|v| v.kind() == "self") {
+                                RefQual::SelfType
+                            } else {
+                                RefQual::Method(receiver_hint(value.map_or("", |v| out.text(v))))
+                            };
+                            // Receiver first: `a.b().c()` runs `b` before `c`
+                            if let Some(v) = value {
+                                out.sites
+                                    .extend(collect_references(v, source, skip_node_id));
+                            }
+                            if let Some(name) = f.child_by_field_name("field") {
+                                out.push(name, qual, true);
+                            }
                         }
+                        _ => descend.push(f),
                     }
                 }
-            }
-            "scoped_identifier" => {
-                let text = &source[node.byte_range()];
-                // Record both the terminal name AND any CamelCase type prefix (e.g. `Foo::new()` -> `Foo`, `MyEnum::Var` -> `MyEnum`)
-                for seg in text.split("::") {
-                    let seg = seg.trim();
-                    if seg.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false)
-                        && is_meaningful_ident(seg)
-                    {
-                        refs.push(seg.to_string());
-                    }
-                }
-                if let Some(last) = text.rsplit("::").next() {
-                    if is_meaningful_ident(last) {
-                        refs.push(last.to_string());
-                    }
-                }
+                descend.extend(node.child_by_field_name("arguments"));
             }
             "macro_invocation" => {
                 if let Some(m) = node.child_by_field_name("macro") {
-                    let text = &source[m.byte_range()];
-                    let last = text.rsplit("::").next().unwrap_or(text);
+                    let last = out.text(m).rsplit("::").next().unwrap_or("").trim();
                     if is_meaningful_ident(last) {
-                        refs.push(format!("{last}!"));
+                        out.sites.push(RefSite {
+                            name: format!("{last}!"),
+                            qual: RefQual::Bare,
+                            is_call: true,
+                            line: m.start_position().row + 1,
+                        });
                     }
                 }
+                let mut cursor = node.walk();
+                descend.extend(
+                    node.children(&mut cursor)
+                        .filter(|c| c.kind() == "token_tree"),
+                );
             }
-            _ => {}
+            "token_tree" => {
+                out.token_tree(node);
+                let mut cursor = node.walk();
+                descend.extend(
+                    node.children(&mut cursor)
+                        .filter(|c| c.kind() == "token_tree"),
+                );
+            }
+            _ => {
+                let mut cursor = node.walk();
+                descend.extend(node.children(&mut cursor));
+            }
         }
-
-        let mut cursor = node.walk();
-        for child in node.children(&mut cursor) {
-            stack.push(child);
-        }
+        stack.extend(descend.into_iter().rev());
     }
 
-    refs
+    out.sites
 }
 
-fn extract_callee_names(func_node: Node, source: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    match func_node.kind() {
-        "identifier" => out.push(source[func_node.byte_range()].to_string()),
-        "field_expression" => {
-            if let Some(f) = func_node.child_by_field_name("field") {
-                out.push(source[f.byte_range()].to_string());
-            }
-        }
-        "scoped_identifier" => {
-            let text = &source[func_node.byte_range()];
-            for seg in text.split("::") {
-                let seg = seg.trim();
-                if seg.chars().next().map(|c| c.is_ascii_uppercase()).unwrap_or(false) {
-                    out.push(seg.to_string());
-                }
-            }
-            if let Some(last) = text.rsplit("::").next() {
-                out.push(last.to_string());
-            }
-        }
-        "generic_function" => {
-            if let Some(f) = func_node.child_by_field_name("function") {
-                out.extend(extract_callee_names(f, source));
-            }
-        }
-        _ => {}
+struct RefCollector<'a> {
+    source: &'a str,
+    sites: Vec<RefSite>,
+}
+
+impl<'a> RefCollector<'a> {
+    fn text(&self, node: Node) -> &'a str {
+        &self.source[node.byte_range()]
     }
-    out
+
+    fn push(&mut self, node: Node, qual: RefQual, is_call: bool) {
+        let name = self.text(node);
+        // A qualifier disambiguates names like `new` that would be meaningless on their own
+        let precise = match &qual {
+            RefQual::SelfType | RefQual::Path(_) => true,
+            RefQual::Method(receiver) => !receiver.is_empty(),
+            RefQual::Bare => false,
+        };
+        if name == "Self" || !(is_meaningful_ident(name) || precise && name.len() >= 2) {
+            return;
+        }
+        self.sites.push(RefSite {
+            name: name.to_string(),
+            qual,
+            is_call,
+            line: node.start_position().row + 1,
+        });
+    }
+
+    /// Records `path::name`, returning a nested path node that still needs visiting.
+    fn scoped<'t>(&mut self, node: Node<'t>, is_call: bool) -> Option<Node<'t>> {
+        let name = node.child_by_field_name("name")?;
+        let path = node.child_by_field_name("path");
+        let qual = path
+            .map(|p| path_qualifier(self.text(p)))
+            .unwrap_or(RefQual::Bare);
+        if let Some(p) = path.filter(|p| p.kind() == "identifier") {
+            if self.text(p).starts_with(|c: char| c.is_ascii_uppercase()) {
+                self.push(p, RefQual::Bare, false);
+            }
+        }
+        self.push(name, qual, is_call);
+        path.filter(|p| p.kind() != "identifier")
+    }
+
+    /// Macro arguments are raw tokens, so calls are recovered from `name (`, `. name (`, `A :: b`.
+    fn token_tree(&mut self, node: Node) {
+        let mut cursor = node.walk();
+        let kids: Vec<Node> = node.children(&mut cursor).collect();
+        for (i, kid) in kids.iter().enumerate() {
+            if kid.kind() != "identifier" && kid.kind() != "type_identifier" {
+                continue;
+            }
+            let at = |off: isize| {
+                i.checked_add_signed(off)
+                    .and_then(|j| kids.get(j))
+                    .map(|n| self.text(*n))
+                    .unwrap_or("")
+            };
+            let text = at(0);
+            let is_call = kids
+                .get(i + 1)
+                .is_some_and(|n| n.kind() == "token_tree" && self.text(*n).starts_with('('));
+            let qual = match (at(-1), at(-2)) {
+                ("::", q) if !q.is_empty() => path_qualifier(q),
+                (".", "self") => RefQual::SelfType,
+                (".", receiver) => RefQual::Method(receiver_hint(receiver)),
+                _ => RefQual::Bare,
+            };
+            let named = text.starts_with(|c: char| c.is_ascii_uppercase());
+            if is_call || (named && !matches!(qual, RefQual::Method(_))) {
+                self.push(*kid, qual, is_call);
+            }
+        }
+    }
+}
+
+/// `self.depth_grid` and `grid.lock()` name what they hold: `depth_grid`, `grid`.
+fn receiver_hint(receiver: &str) -> String {
+    let mut rest = receiver.trim();
+    while let Some(inner) = rest.strip_suffix(')') {
+        let Some(open) = inner.rfind('(') else { break };
+        // Step over `.lock()`-like calls to the thing they're called on
+        rest = inner[..open].rsplit_once('.').map_or("", |(before, _)| before);
+    }
+    rest.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("")
+        .to_string()
+}
+
+fn path_qualifier(path: &str) -> RefQual {
+    let base = path.split('<').next().unwrap_or(path).trim_end_matches(':');
+    let last = base.rsplit("::").next().unwrap_or(base).trim();
+    match last {
+        "Self" => RefQual::SelfType,
+        "" => RefQual::Bare,
+        _ => RefQual::Path(last.to_string()),
+    }
+}
+
+fn is_const_name(name: &str) -> bool {
+    name.len() >= 3
+        && name.chars().any(|c| c.is_ascii_uppercase())
+        && name
+            .chars()
+            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
 fn is_meaningful_ident(ident: &str) -> bool {
@@ -1346,11 +1444,6 @@ pub fn is_noisy_ident(ident: &str) -> bool {
     )
 }
 
-fn dedup_vec(v: &mut Vec<String>) {
-    let mut seen = HashSet::new();
-    v.retain(|item| seen.insert(item.clone()));
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1401,9 +1494,25 @@ mod tests {
         // Doc comment attached to save_chunk AND indentation preserved on line 1
         let save = syms.iter().find(|s| s.name == "save_chunk").unwrap();
         assert!(save.source.starts_with("    /// Saves a chunk synchronously."));
-        assert!(save.references.contains(&"flush_buffer".to_string()));
-        assert!(save.references.contains(&"RegionEntry".to_string()));
+        let has = |name: &str, qual: RefQual| {
+            save.refs.iter().any(|r| r.name == name && r.qual == qual)
+        };
+        assert!(has("flush_buffer", RefQual::SelfType));
+        assert!(has("RegionEntry", RefQual::Bare));
+        assert!(has("new", RefQual::Path("RegionEntry".into())));
         assert_eq!(save.impl_target_type.as_deref(), Some("RegionStore"));
+    }
+
+    #[test]
+    fn references_cover_constants_macros_and_call_order() {
+        let src = "fn go(w: &World) {\n    let a = w.first(MAX_POWER).second();\n    assert_eq!(helper(a), Shape::area(a));\n}\n";
+        let syms = RustAdapter::new().extract_symbols("src/lib.rs", src);
+        let seen: Vec<(&str, usize)> = syms[0].refs.iter().map(|r| (r.name.as_str(), r.line)).collect();
+        let pos = |n: &str| seen.iter().position(|(s, _)| *s == n).unwrap_or_else(|| panic!("{n} missing in {seen:?}"));
+        assert!(pos("first") < pos("second"));
+        assert_eq!(seen[pos("MAX_POWER")].1, 2);
+        assert_eq!(seen[pos("helper")].1, 3);
+        assert!(syms[0].refs.iter().any(|r| r.name == "area" && r.qual == RefQual::Path("Shape".into())));
     }
 
     #[test]

@@ -1,14 +1,18 @@
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use similar::{ChangeTag, TextDiff};
 
+use crate::flow::build_stories;
 use crate::git::git_grep_rust_symbols;
+use crate::graph::{
+    GraphInput, build_dependency_graph, call_delta, is_type_kind, trait_in_container,
+};
 use crate::lang::rust::is_noisy_ident;
 use crate::lang::{LanguageRegistry, normalize_whitespace};
 use crate::model::{
-    BlastRadiusRef, ChangeKind, DeterministicChapter, DiffLine, DiffLineKind, DiffTarget,
-    ExtractedSymbol, FileStatus, GraphEdge, HazardChip, HazardKind, ImpactCategory, ItemId,
-    MapStats, RawFileDiff, ReviewItem, ReviewMap, SymbolKind, Visibility,
+    BlastRadiusRef, ChangeKind, DiffLine, DiffLineKind, DiffTarget, ExtractedSymbol, FileStatus,
+    HazardChip, HazardKind, ImpactCategory, ItemId,
+    MapStats, RawFileDiff, RefSite, ReviewItem, ReviewMap, SymbolKind, Visibility,
 };
 
 #[derive(Debug, Clone)]
@@ -34,17 +38,10 @@ pub fn analyze_diff(
 ) -> ReviewMap {
     let registry = LanguageRegistry::default_registry();
     let mut draft_items: Vec<DraftItem> = Vec::new();
-    let mut changed_paths: HashSet<String> = HashSet::new();
     let mut git_additions = 0usize;
     let mut git_deletions = 0usize;
 
     for file in files {
-        if let Some(p) = &file.new_path {
-            changed_paths.insert(p.clone());
-        }
-        if let Some(p) = &file.old_path {
-            changed_paths.insert(p.clone());
-        }
         for h in &file.hunks {
             git_additions += h.added_lines.len();
             git_deletions += h.removed_lines.len();
@@ -59,16 +56,26 @@ pub fn analyze_diff(
     detect_moves(&mut draft_items);
 
     // Build ReviewItems while preserving clean AST-extracted references & impl target metadata
-    let mut item_meta: Vec<GraphInputMeta> = Vec::with_capacity(draft_items.len());
+    let mut graph_inputs: Vec<GraphInput> = Vec::with_capacity(draft_items.len());
     let mut items: Vec<ReviewItem> = draft_items
         .into_iter()
         .enumerate()
-        .map(|(id, d)| {
-            item_meta.push(GraphInputMeta {
-                references: d.references.clone(),
-                impl_target_type: d.impl_target_type.clone(),
-            });
-            d.into_review_item(id)
+        .map(|(id, mut d)| {
+            let input = GraphInput {
+                refs: std::mem::take(&mut d.refs),
+                old_refs: std::mem::take(&mut d.old_refs),
+                owner: d.impl_target_type.take(),
+            };
+            let mut item = d.into_review_item(id);
+            if matches!(
+                item.change_kind,
+                ChangeKind::Modified | ChangeKind::SignatureChanged
+            ) {
+                (item.calls_added, item.calls_removed) =
+                    call_delta(&input.old_refs, &input.refs);
+            }
+            graph_inputs.push(input);
+            item
         })
         .collect();
 
@@ -76,18 +83,20 @@ pub fn analyze_diff(
     detect_ripple_groups(&mut items);
 
     // Build clean AST-based dependency graph + test coverage links
-    let edges = build_dependency_graph(&mut items, &item_meta);
+    let edges = build_dependency_graph(&mut items, &graph_inputs);
+
+    let owners: Vec<Option<String>> = graph_inputs.into_iter().map(|g| g.owner).collect();
 
     // Revision-exact blast-radius scan at `head_ref` via `git grep`
     if opts.scan_blast_radius {
-        scan_unchanged_blast_radius(&target, &changed_paths, &mut items, opts.max_blast_refs_per_item);
+        let limit = opts.max_blast_refs_per_item;
+        scan_unchanged_blast_radius(&target, &mut items, &owners, limit);
     }
 
     // Compute guided reading order (container-aware + dependency-aware)
     let reading_order = compute_reading_order(&mut items);
 
-    // Build deterministic connected-component chapters (work with zero AI!)
-    let deterministic_chapters = build_deterministic_chapters(&items, &edges);
+    let stories = build_stories(&items, &edges, &owners);
 
     // Compute stats (including true git numstat totals)
     let stats = compute_stats(files.len(), git_additions, git_deletions, &items);
@@ -96,15 +105,10 @@ pub fn analyze_diff(
         target,
         items,
         edges,
-        deterministic_chapters,
+        stories,
         reading_order,
         stats,
     }
-}
-
-struct GraphInputMeta {
-    references: Vec<String>,
-    impl_target_type: Option<String>,
 }
 
 struct DraftItem {
@@ -125,7 +129,8 @@ struct DraftItem {
     old_source: String,
     new_source: String,
     code_tokens: String,
-    references: Vec<String>,
+    refs: Vec<RefSite>,
+    old_refs: Vec<RefSite>,
     impl_target_type: Option<String>,
     signals: Vec<String>,
     is_test: bool,
@@ -167,6 +172,7 @@ impl DraftItem {
             self.is_test,
             self.is_dep_manifest,
             &diff_lines,
+            &full_diff_lines,
         );
 
         ReviewItem {
@@ -198,6 +204,8 @@ impl DraftItem {
             callers: Vec::new(),
             covering_tests: Vec::new(),
             unchanged_callers: Vec::new(),
+            calls_added: Vec::new(),
+            calls_removed: Vec::new(),
             reading_rank: id,
         }
     }
@@ -276,7 +284,8 @@ fn extract_file_items(
             old_source: String::new(),
             new_source: String::new(),
             code_tokens: String::new(),
-            references: Vec::new(),
+            refs: Vec::new(),
+            old_refs: Vec::new(),
             impl_target_type: None,
             signals: vec![signal.into()],
             is_test: false,
@@ -338,7 +347,8 @@ fn extract_file_items(
             old_source: old_src,
             new_source: new_src,
             code_tokens: norm,
-            references: Vec::new(),
+            refs: Vec::new(),
+            old_refs: Vec::new(),
             impl_target_type: None,
             signals: Vec::new(),
             is_test: false,
@@ -437,7 +447,8 @@ fn extract_file_items(
             old_source: old_sym.map(|o| o.source.clone()).unwrap_or_default(),
             new_source: new_sym.source.clone(),
             code_tokens: new_sym.code_tokens.clone(),
-            references: new_sym.references.clone(),
+            refs: new_sym.refs.clone(),
+            old_refs: old_sym.map(|o| o.refs.clone()).unwrap_or_default(),
             impl_target_type: new_sym.impl_target_type.clone(),
             signals,
             is_test: new_sym.is_test,
@@ -490,7 +501,8 @@ fn extract_file_items(
             old_source: old_sym.source.clone(),
             new_source: String::new(),
             code_tokens: old_sym.code_tokens.clone(),
-            references: old_sym.references.clone(),
+            refs: old_sym.refs.clone(),
+            old_refs: Vec::new(),
             impl_target_type: old_sym.impl_target_type.clone(),
             signals,
             is_test: old_sym.is_test,
@@ -565,7 +577,8 @@ fn extract_file_items(
                 old_source: old_excerpt,
                 new_source: new_excerpt,
                 code_tokens: norm,
-                references: Vec::new(),
+                refs: Vec::new(),
+                old_refs: Vec::new(),
                 impl_target_type: None,
                 signals: vec!["top-level attributes/comments".into()],
                 is_test: false,
@@ -803,10 +816,12 @@ fn detect_moves(items: &mut Vec<DraftItem>) {
         let old_src = items[del_idx].old_source.clone();
         let old_range = items[del_idx].old_line_range;
         let old_sig = items[del_idx].old_signature.clone();
+        let old_refs = std::mem::take(&mut items[del_idx].refs);
 
         let add = &mut items[add_idx];
         add.old_file_path = Some(old_path.clone());
         add.old_source = old_src;
+        add.old_refs = old_refs;
         add.old_line_range = old_range;
         add.old_signature = old_sig.clone();
 
@@ -958,9 +973,9 @@ fn detect_hazards(
     is_test: bool,
     is_dep_manifest: bool,
     diff_lines: &[DiffLine],
+    full_diff_lines: &[DiffLine],
 ) -> Vec<HazardChip> {
     let mut chips: Vec<HazardChip> = Vec::new();
-    let mut seen_kinds: HashSet<HazardKind> = HashSet::new();
 
     if is_dep_manifest {
         for dl in diff_lines {
@@ -983,14 +998,19 @@ fn detect_hazards(
         return chips;
     }
 
+    for (line, guard) in guards_held_across_await(full_diff_lines) {
+        chips.push(HazardChip {
+            kind: HazardKind::Concurrency,
+            line: Some(line),
+            detail: format!("awaits while `{guard}` is locked"),
+        });
+    }
     let mut record = |kind: HazardKind, line: Option<usize>, detail: &str| {
-        if seen_kinds.insert(kind) {
-            chips.push(HazardChip {
-                kind,
-                line,
-                detail: detail.to_string(),
-            });
-        }
+        chips.push(HazardChip {
+            kind,
+            line,
+            detail: detail.to_string(),
+        });
     };
 
     for dl in diff_lines {
@@ -1037,9 +1057,6 @@ fn detect_hazards(
             "Ordering::Relaxed",
             "spawn_blocking",
             "block_on",
-            ".lock()",
-            ".write()",
-            ".read()",
         ] {
             if code.contains(pat) {
                 record(
@@ -1071,6 +1088,42 @@ fn detect_hazards(
     }
 
     chips
+}
+
+/// Finds `.await`s reached while a `let guard = x.lock();` from an enclosing scope is still alive,
+/// where this change added either end. Returns the await's line and the guard's name.
+fn guards_held_across_await(full_diff: &[DiffLine]) -> Vec<(usize, String)> {
+    let mut held: Vec<(String, usize, bool)> = Vec::new();
+    let mut found = Vec::new();
+    for dl in full_diff.iter().filter(|l| l.kind != DiffLineKind::Removed) {
+        let code = strip_comments_and_strings(&dl.text);
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let indent = code.len() - code.trim_start().len();
+        // Leaving the block the guard was declared in drops it
+        held.retain(|(guard, depth, _)| {
+            indent >= *depth && !trimmed.contains(&format!("drop({guard})"))
+        });
+        let added = dl.kind == DiffLineKind::Added;
+        if trimmed.contains(".await") {
+            let guard = held.iter().find(|(_, _, guard_added)| added || *guard_added);
+            if let (Some((guard, ..)), Some(line)) = (guard, dl.new_line) {
+                found.push((line, guard.clone()));
+            }
+        }
+        let locks = [".lock();", ".read();", ".write();"];
+        if let Some(rest) = trimmed.strip_prefix("let ") {
+            if locks.iter().any(|l| rest.ends_with(l)) {
+                let name = rest.trim_start_matches("mut ");
+                if let Some(name) = tokenize_idents(name).into_iter().next() {
+                    held.push((name, indent, added));
+                }
+            }
+        }
+    }
+    found
 }
 
 fn contains_word(haystack: &str, word: &str) -> bool {
@@ -1202,605 +1255,173 @@ fn build_inline_diff_line(
     }
 }
 
-/// Builds a clean AST-based dependency graph (`from` calls/uses `to`), respecting visibility,
-/// separating test-coverage edges (`covering_tests`), and marking impl-container links cleanly
-/// so a struct's own methods don't inflate its caller importance score.
-fn build_dependency_graph(
+/// Finds uses of changed symbols from code this diff leaves alone, at the target revision.
+///
+/// `git grep` only matches words, so hits are filtered by how they're written: a function must be
+/// called, and a method whose name exists on several types must name its type (or be `self.` next
+/// to its own impl). Missing a use is better than sending the reader to an unrelated one.
+fn scan_unchanged_blast_radius(
+    target: &DiffTarget,
     items: &mut [ReviewItem],
-    meta: &[GraphInputMeta],
-) -> Vec<GraphEdge> {
+    owners: &[Option<String>],
+    max_refs_per_item: usize,
+) {
     let mut by_name: HashMap<String, Vec<ItemId>> = HashMap::new();
+    let mut changed_ranges: HashMap<String, Vec<(usize, usize)>> = HashMap::new();
     for item in items.iter() {
-        if matches!(
-            item.kind,
-            SymbolKind::Imports | SymbolKind::FileBlock | SymbolKind::Impl | SymbolKind::Module
-        ) {
-            continue;
+        if let Some(range) = item.new_line_range {
+            let ranges = changed_ranges.entry(item.file_path.clone()).or_default();
+            ranges.push(range);
         }
-        if item.name.len() >= 3 && !is_noisy_ident(&item.name) {
+        let nameable = is_type_kind(item.kind)
+            || matches!(
+                item.kind,
+                SymbolKind::Function | SymbolKind::Method | SymbolKind::Const | SymbolKind::Static
+            );
+        if nameable
+            && !matches!(
+                item.category,
+                ImpactCategory::Tests | ImpactCategory::DocsAndConfig
+            )
+            && item.name.len() >= 4
+            && !is_noisy_ident(&item.name)
+        {
             by_name.entry(item.name.clone()).or_default().push(item.id);
         }
     }
 
-    let mut edges: Vec<GraphEdge> = Vec::new();
-    let mut edge_set: HashSet<(ItemId, ItemId)> = HashSet::new();
+    // Methods reached through a trait: only code that knows the trait can be calling them
+    let traits: HashSet<&str> = items
+        .iter()
+        .filter_map(|i| trait_in_container(i.container.as_deref()?))
+        .collect();
+    let mut knows_trait: HashSet<(&str, &str)> = HashSet::new();
+    let mut defined_in: HashMap<&str, HashSet<&str>> = HashMap::new();
 
-    for from_id in 0..items.len() {
-        let from_file = items[from_id].file_path.clone();
-        let from_crate = items[from_id].crate_name.clone();
-        let from_container = items[from_id].container.clone();
-        let from_is_test = items[from_id].category == ImpactCategory::Tests;
-
-        let Some(m) = meta.get(from_id) else {
-            continue;
-        };
-
-        // Optional structural link from method -> its owning struct/enum/trait (marked `is_container_link`)
-        if let Some(target_ty) = &m.impl_target_type {
-            if let Some(cands) = by_name.get(target_ty) {
-                if let Some(&to_id) = cands
-                    .iter()
-                    .find(|&&cid| cid != from_id && items[cid].file_path == from_file)
-                    .or_else(|| {
-                        cands
-                            .iter()
-                            .find(|&&cid| cid != from_id && items[cid].crate_name == from_crate)
-                    })
-                {
-                    if edge_set.insert((from_id, to_id)) {
-                        edges.push(GraphEdge {
-                            from: from_id,
-                            to: to_id,
-                            via_symbol: target_ty.clone(),
-                            is_container_link: true,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Semantic AST references (calls, types, associated fn receivers)
-        for sym_ref in &m.references {
-            let Some(candidates) = by_name.get(sym_ref) else {
-                continue;
-            };
-
-            // Filter by Rust visibility rules!
-            let visible: Vec<ItemId> = candidates
-                .iter()
-                .copied()
-                .filter(|&cid| {
-                    if cid == from_id {
-                        return false;
-                    }
-                    match items[cid].visibility {
-                        Visibility::Private => items[cid].file_path == from_file,
-                        Visibility::Crate => items[cid].crate_name == from_crate,
-                        Visibility::Public | Visibility::Unknown => true,
-                    }
-                })
-                .collect();
-
-            if visible.is_empty() {
-                continue;
-            }
-
-            // Pick a single best match when unambiguous (never fan out to multiple unrelated targets!)
-            let chosen: Option<ItemId> = if visible.len() == 1 {
-                Some(visible[0])
-            } else {
-                let same_container: Vec<ItemId> = visible
-                    .iter()
-                    .copied()
-                    .filter(|&cid| items[cid].container == from_container)
-                    .collect();
-                if same_container.len() == 1 {
-                    Some(same_container[0])
-                } else {
-                    let same_file: Vec<ItemId> = visible
-                        .iter()
-                        .copied()
-                        .filter(|&cid| items[cid].file_path == from_file)
-                        .collect();
-                    if same_file.len() == 1 {
-                        Some(same_file[0])
-                    } else {
-                        let same_crate: Vec<ItemId> = visible
-                            .iter()
-                            .copied()
-                            .filter(|&cid| items[cid].crate_name == from_crate)
-                            .collect();
-                        if same_crate.len() == 1 {
-                            Some(same_crate[0])
-                        } else {
-                            None
-                        }
-                    }
-                }
-            };
-
-            if let Some(to_id) = chosen {
-                if edge_set.insert((from_id, to_id)) {
-                    let is_container = m.impl_target_type.as_deref() == Some(sym_ref.as_str());
-                    edges.push(GraphEdge {
-                        from: from_id,
-                        to: to_id,
-                        via_symbol: sym_ref.clone(),
-                        is_container_link: is_container,
-                    });
-                }
-            }
-        }
-
-        let _ = from_is_test;
-    }
-
-    for e in &edges {
-        let from_is_test = items[e.from].category == ImpactCategory::Tests;
-        let to_is_test = items[e.to].category == ImpactCategory::Tests;
-
-        items[e.from].callees.push(e.to);
-
-        if from_is_test && !to_is_test {
-            items[e.to].covering_tests.push(e.from);
-        } else if !e.is_container_link {
-            items[e.to].callers.push(e.from);
-        }
-    }
-
-    for item in items.iter_mut() {
-        item.callees.sort_unstable();
-        item.callees.dedup();
-        item.callers.sort_unstable();
-        item.callers.dedup();
-        item.covering_tests.sort_unstable();
-        item.covering_tests.dedup();
-    }
-
-    edges
-}
-
-/// Revision-exact blast-radius scan using `git grep -n -w -F` at `target.head_ref`.
-fn scan_unchanged_blast_radius(
-    target: &DiffTarget,
-    changed_paths: &HashSet<String>,
-    items: &mut [ReviewItem],
-    max_refs_per_item: usize,
-) {
-    let mut name_to_items: HashMap<String, Vec<ItemId>> = HashMap::new();
-    for item in items.iter() {
-        if !matches!(item.visibility, Visibility::Public | Visibility::Crate) {
-            continue;
-        }
-        if item.category == ImpactCategory::Tests {
-            continue;
-        }
-        let interesting = matches!(
-            item.change_kind,
-            ChangeKind::SignatureChanged | ChangeKind::Deleted
-        ) || (item.category == ImpactCategory::ApiAndTypes
-            && matches!(
-                item.kind,
-                SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Union | SymbolKind::Trait
-            )
-            && item.change_kind != ChangeKind::Added);
-
-        if !interesting {
-            continue;
-        }
-        if item.name.len() < 4 || is_noisy_ident(&item.name) {
-            continue;
-        }
-        name_to_items
-            .entry(item.name.clone())
-            .or_default()
-            .push(item.id);
-    }
-
-    if name_to_items.is_empty() {
-        return;
-    }
-
-    let symbols: Vec<String> = name_to_items.keys().cloned().collect();
+    let mut symbols: Vec<String> = by_name.keys().cloned().collect();
+    symbols.extend(traits.iter().map(|t| t.to_string()));
+    symbols.sort_unstable();
+    symbols.dedup();
     let Ok(matches) = git_grep_rust_symbols(target, &symbols) else {
         return;
     };
 
+    // A name defined outside the changed code can't be attributed by name alone
+    let mut ambiguous: HashSet<&str> = HashSet::new();
+    let mut hits: Vec<(&str, usize, &str, String)> = Vec::new();
+    for (path, line, raw) in &matches {
+        for word in tokenize_idents(raw) {
+            if let Some(tr) = traits.get(word.as_str()) {
+                knows_trait.insert((path, tr));
+            }
+        }
+        let changed = changed_ranges
+            .get(path)
+            .is_some_and(|rs| rs.iter().any(|&(s, e)| (s..=e).contains(line)));
+        if changed || raw.trim_start().starts_with("//") {
+            continue;
+        }
+        let code = strip_comments_and_strings(raw);
+        if let Some((_, after)) = code.split_once("fn ") {
+            let defined = tokenize_idents(after).into_iter().next();
+            if let Some((name, _)) = defined.and_then(|d| by_name.get_key_value(&d)) {
+                ambiguous.insert(name);
+                defined_in.entry(name).or_default().insert(path);
+            }
+        }
+        if !is_import_or_header(&code) {
+            hits.push((path, *line, raw, code));
+        }
+    }
+
     let registry = LanguageRegistry::default_registry();
-
-    // Separate non-`use` call/usage sites from `use` import lines so real usages fill the cap first!
-    let mut non_use_hits: HashMap<ItemId, Vec<BlastRadiusRef>> = HashMap::new();
-    let mut use_hits: HashMap<ItemId, Vec<BlastRadiusRef>> = HashMap::new();
-
-    for (rel_str, line_no, raw_line) in matches {
-        if changed_paths.contains(&rel_str) {
-            continue;
-        }
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("//") {
-            continue;
-        }
-        let code_only = strip_comments_and_strings(&raw_line);
-        let (crate_name, _) = registry.adapter_for(&rel_str).infer_crate_and_module(&rel_str);
-        let is_use_line = trimmed.starts_with("use ") || trimmed.starts_with("pub use ");
-
-        for tok in tokenize_idents(&code_only) {
-            let Some(target_ids) = name_to_items.get(&tok) else {
-                continue;
-            };
-            for &id in target_ids {
-                if items[id].visibility == Visibility::Crate
-                    && items[id].crate_name != crate_name
-                {
-                    continue;
-                }
-                let bucket = if is_use_line {
-                    use_hits.entry(id).or_default()
-                } else {
-                    non_use_hits.entry(id).or_default()
+    let mut found: HashMap<ItemId, Vec<BlastRadiusRef>> = HashMap::new();
+    for (path, line, raw, code) in hits {
+        let (crate_name, _) = registry.adapter_for(path).infer_crate_and_module(path);
+        let words: HashSet<String> = tokenize_idents(&code).into_iter().collect();
+        for word in &words {
+            for &id in by_name.get(word).into_iter().flatten() {
+                let item = &items[id];
+                let refs = found.entry(id).or_default();
+                let reachable = match item.visibility {
+                    Visibility::Private if item.kind != SymbolKind::Method => {
+                        item.file_path == path
+                    }
+                    Visibility::Private | Visibility::Crate => item.crate_name == crate_name,
+                    Visibility::Public | Visibility::Unknown => true,
                 };
-                if bucket.len() >= max_refs_per_item {
-                    continue;
-                }
-                if bucket
-                    .last()
-                    .map(|r| r.file_path == rel_str && r.line == line_no)
-                    .unwrap_or(false)
+                let unclear = ambiguous.contains(word.as_str()) || by_name[word].len() > 1;
+                let through_trait = || {
+                    let tr = trait_in_container(item.container.as_deref()?)?;
+                    // Every other definition belongs to the trait, so any call must too
+                    let only_there = defined_in
+                        .get(word.as_str())
+                        .is_some_and(|files| files.iter().all(|f| knows_trait.contains(&(f, tr))));
+                    let known = only_there || knows_trait.contains(&(path, tr));
+                    (known && code.contains(&format!(".{word}("))).then_some(())
+                };
+                if refs.len() < max_refs_per_item
+                    && reachable
+                    && (is_use_of(item, owners[id].as_deref(), path, &code, unclear)
+                        || through_trait().is_some())
                 {
-                    continue;
-                }
-                bucket.push(BlastRadiusRef {
-                    file_path: rel_str.clone(),
-                    line: line_no,
-                    snippet: truncate_snippet(trimmed, 120),
-                    crate_name: Some(crate_name.clone()),
-                });
-            }
-        }
-    }
-
-    for item in items.iter_mut() {
-        let mut combined = non_use_hits.remove(&item.id).unwrap_or_default();
-        if combined.len() < max_refs_per_item {
-            if let Some(uses) = use_hits.remove(&item.id) {
-                let remaining = max_refs_per_item - combined.len();
-                combined.extend(uses.into_iter().take(remaining));
-            }
-        }
-        item.unchanged_callers = combined;
-    }
-}
-
-/// Builds deterministic chapters from connected components of non-noise changed items
-/// (ordered topologically inside each component: types -> callees -> callers).
-/// Uses hub-node damping + module-level splitting for oversized components so large multi-subsystem
-/// branches never collapse into a single 500-item mega-chapter.
-fn build_deterministic_chapters(
-    items: &[ReviewItem],
-    edges: &[GraphEdge],
-) -> Vec<DeterministicChapter> {
-    let active: HashSet<ItemId> = items
-        .iter()
-        .filter(|i| !i.category.is_noise() && i.category != ImpactCategory::Tests)
-        .map(|i| i.id)
-        .collect();
-
-    if active.is_empty() {
-        return Vec::new();
-    }
-
-    // Full undirected adjacency (semantic edges + shared container)
-    let mut full_adj: HashMap<ItemId, Vec<ItemId>> = HashMap::new();
-    for &id in &active {
-        full_adj.entry(id).or_default();
-    }
-    for e in edges {
-        if active.contains(&e.from) && active.contains(&e.to) {
-            full_adj.entry(e.from).or_default().push(e.to);
-            full_adj.entry(e.to).or_default().push(e.from);
-        }
-    }
-
-    // Link methods sharing the same `(file_path, container)` into the same component
-    let mut by_container: HashMap<(&str, &str), Vec<ItemId>> = HashMap::new();
-    for &id in &active {
-        if let Some(c) = items[id].container.as_deref() {
-            by_container
-                .entry((items[id].file_path.as_str(), c))
-                .or_default()
-                .push(id);
-        }
-    }
-    for group in by_container.values() {
-        for win in group.windows(2) {
-            full_adj.entry(win[0]).or_default().push(win[1]);
-            full_adj.entry(win[1]).or_default().push(win[0]);
-        }
-    }
-
-    // Identify high-degree cross-cutting hubs (like `World`, `SaveDurability`, `write`) so they
-    // don't transitively glue unrelated subsystems into one giant hairball.
-    let hubs: HashSet<ItemId> = full_adj
-        .iter()
-        .filter_map(|(&id, nbrs)| {
-            let unique_nbrs: HashSet<ItemId> = nbrs.iter().copied().collect();
-            (unique_nbrs.len() >= 12).then_some(id)
-        })
-        .collect();
-
-    let mut visited: HashSet<ItemId> = HashSet::new();
-    let mut components: Vec<Vec<ItemId>> = Vec::new();
-    let mut sorted_active: Vec<ItemId> = active.iter().copied().collect();
-    sorted_active.sort_unstable();
-
-    // Pass 1: Connected components among non-hub items
-    for &start in &sorted_active {
-        if hubs.contains(&start) || !visited.insert(start) {
-            continue;
-        }
-        let mut comp = Vec::new();
-        let mut queue = VecDeque::new();
-        queue.push_back(start);
-        while let Some(cur) = queue.pop_front() {
-            comp.push(cur);
-            if let Some(nbrs) = full_adj.get(&cur) {
-                for &n in nbrs {
-                    if !hubs.contains(&n) && visited.insert(n) {
-                        queue.push_back(n);
-                    }
+                    refs.push(BlastRadiusRef {
+                        file_path: path.to_string(),
+                        line,
+                        snippet: truncate_snippet(raw.trim(), 120),
+                        crate_name: Some(crate_name.clone()),
+                    });
                 }
             }
         }
-        components.push(comp);
     }
-
-    // Pass 2: Attach each hub to the component where it shares the most edges (preferring same module)
-    let mut item_to_comp: HashMap<ItemId, usize> = HashMap::new();
-    for (ci, comp) in components.iter().enumerate() {
-        for &id in comp {
-            item_to_comp.insert(id, ci);
-        }
-    }
-    for &hub_id in &sorted_active {
-        if !hubs.contains(&hub_id) {
-            continue;
-        }
-        let hub_mod = top_module_key(&items[hub_id]);
-        let mut comp_scores: HashMap<usize, usize> = HashMap::new();
-        if let Some(nbrs) = full_adj.get(&hub_id) {
-            for &n in nbrs {
-                if let Some(&ci) = item_to_comp.get(&n) {
-                    let bonus = if top_module_key(&items[n]) == hub_mod { 3 } else { 1 };
-                    *comp_scores.entry(ci).or_default() += bonus;
-                }
-            }
-        }
-        if let Some((&best_ci, _)) = comp_scores.iter().max_by_key(|&(_, score)| score) {
-            components[best_ci].push(hub_id);
-            item_to_comp.insert(hub_id, best_ci);
-        } else {
-            let ci = components.len();
-            components.push(vec![hub_id]);
-            item_to_comp.insert(hub_id, ci);
-        }
-    }
-
-    // Pass 3: Split any oversized component (>40 items) cleanly by `(crate, subsystem_module)`
-    let mut refined_comps: Vec<Vec<ItemId>> = Vec::new();
-    for comp in components {
-        if comp.len() <= 40 {
-            refined_comps.push(comp);
-        } else {
-            let mut by_submod: BTreeMap<(String, String), Vec<ItemId>> = BTreeMap::new();
-            for id in comp {
-                let it = &items[id];
-                let submod = subsystem_module_key(&it.module_path);
-                by_submod
-                    .entry((it.crate_name.clone(), submod))
-                    .or_default()
-                    .push(id);
-            }
-            for (_, sub) in by_submod {
-                refined_comps.push(sub);
-            }
-        }
-    }
-
-    // Fold tiny 1-2 item singletons by `(crate, top_module)`
-    let mut big_comps: Vec<Vec<ItemId>> = Vec::new();
-    let mut singletons_by_mod: BTreeMap<(String, String), Vec<ItemId>> = BTreeMap::new();
-
-    for comp in refined_comps {
-        if comp.len() >= 3 {
-            big_comps.push(comp);
-        } else {
-            let lead = &items[comp[0]];
-            let top_mod = top_module_key(lead);
-            singletons_by_mod
-                .entry((lead.crate_name.clone(), top_mod))
-                .or_default()
-                .extend(comp);
-        }
-    }
-
-    let mut chapters: Vec<(usize, DeterministicChapter)> = Vec::new();
-
-    for mut comp in big_comps {
-        order_component_topologically(&mut comp, items);
-        let title = choose_chapter_title(&comp, items);
-        let total_score: usize = comp.iter().map(|&id| importance_score(&items[id])).sum();
-        let files: BTreeSet<&str> = comp.iter().map(|&id| items[id].file_path.as_str()).collect();
-        let hazards: usize = comp.iter().filter(|&&id| !items[id].hazards.is_empty()).count();
-        let subtitle = if hazards > 0 {
-            format!("{} items across {} files · {} hazards", comp.len(), files.len(), hazards)
-        } else {
-            format!("{} items across {} files", comp.len(), files.len())
-        };
-        chapters.push((
-            total_score,
-            DeterministicChapter {
-                title,
-                subtitle,
-                item_ids: comp,
-            },
-        ));
-    }
-
-    for ((crate_name, top_mod), mut group) in singletons_by_mod {
-        order_component_topologically(&mut group, items);
-        let total_score: usize = group.iter().map(|&id| importance_score(&items[id])).sum();
-        chapters.push((
-            total_score,
-            DeterministicChapter {
-                title: format!("{crate_name}::{top_mod}"),
-                subtitle: format!("{} standalone items", group.len()),
-                item_ids: group,
-            },
-        ));
-    }
-
-    chapters.sort_by(|a, b| b.0.cmp(&a.0));
-    chapters.into_iter().map(|(_, c)| c).collect()
-}
-
-fn top_module_key(item: &ReviewItem) -> String {
-    item.module_path
-        .split("::")
-        .next()
-        .unwrap_or(&item.module_path)
-        .to_string()
-}
-
-fn subsystem_module_key(module_path: &str) -> String {
-    let parts: Vec<&str> = module_path.split("::").filter(|s| !s.is_empty()).collect();
-    if parts.len() >= 2 {
-        format!("{}::{}", parts[0], parts[1])
-    } else {
-        parts.first().copied().unwrap_or("root").to_string()
+    for (id, refs) in found {
+        items[id].unchanged_callers = refs;
     }
 }
 
-fn choose_chapter_title(comp: &[ItemId], items: &[ReviewItem]) -> String {
-    // Dominant subsystem module in this component
-    let mut mod_counts: HashMap<String, usize> = HashMap::new();
-    for &id in comp {
-        let key = subsystem_module_key(&items[id].module_path);
-        *mod_counts.entry(key).or_default() += 1;
-    }
-    let dominant_mod = mod_counts
-        .into_iter()
-        .max_by_key(|&(_, cnt)| cnt)
-        .map(|(m, _)| m)
-        .unwrap_or_else(|| "misc".into());
-
-    // Prefer a prominent non-generic type/trait/container name over generic method verbs like `write`
-    let best_anchor = comp
+/// Lines that name a type without using it: imports (including wrapped lists) and impl headers.
+fn is_import_or_header(code: &str) -> bool {
+    let t = code.trim();
+    ["use ", "pub use ", "impl ", "impl<", "unsafe impl"]
         .iter()
-        .filter(|&&id| {
-            let it = &items[id];
-            !is_generic_chapter_name(&it.name)
-        })
-        .max_by_key(|&&id| {
-            let it = &items[id];
-            let type_bonus = match it.kind {
-                SymbolKind::Struct | SymbolKind::Enum | SymbolKind::Trait => 60,
-                _ => 0,
+        .any(|p| t.starts_with(p))
+        || t.ends_with(',')
+            && t.chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ',' | ' ' | ':' | '{' | '}'))
+            && !t.contains(": ")
+}
+
+fn is_use_of(
+    item: &ReviewItem,
+    owner: Option<&str>,
+    path: &str,
+    code: &str,
+    unclear: bool,
+) -> bool {
+    let name = &item.name;
+    match item.kind {
+        SymbolKind::Method => {
+            let qualified = |q: &str| {
+                code.contains(&format!("{q}::{name}")) || code.contains(&format!("{q}.{name}("))
             };
-            importance_score(it) + type_bonus
-        })
-        .copied();
-
-    match best_anchor {
-        Some(id) => {
-            let it = &items[id];
-            let anchor = it.container.as_deref().unwrap_or(&it.name);
-            let short_anchor = anchor.split('<').next().unwrap_or(anchor).trim();
-            if short_anchor.eq_ignore_ascii_case(&dominant_mod) || dominant_mod == "lib" || dominant_mod == "root" {
-                format!("{short_anchor} ({})", it.crate_name)
-            } else {
-                format!("{dominant_mod} · {short_anchor}")
-            }
+            let by_owner = owner.is_some_and(qualified)
+                || item.file_path == path && (qualified("self") || qualified("Self"));
+            // Implementations are reached through their trait, whose uses aren't theirs
+            let through_trait = trait_in_container(item.container.as_deref().unwrap_or(""));
+            by_owner
+                || !unclear && through_trait.is_none() && code.contains(&format!(".{name}("))
         }
-        None => format!("{}::{dominant_mod}", items[comp[0]].crate_name),
+        SymbolKind::Function => {
+            !unclear && code.contains(&format!("{name}(")) && !code.contains(&format!(".{name}("))
+        }
+        // `Self::ENTITY`-style associated constants repeat across types
+        SymbolKind::Const | SymbolKind::Static => match owner {
+            Some(owner) => code.contains(&format!("{owner}::{name}")),
+            None => !unclear,
+        },
+        _ => !unclear,
     }
-}
-
-fn is_generic_chapter_name(name: &str) -> bool {
-    matches!(
-        name,
-        "new" | "default" | "write" | "read" | "load" | "save" | "flush" | "drop" | "fmt" | "from"
-            | "into" | "clone" | "run" | "tick" | "get" | "set" | "update" | "clear" | "reset"
-            | "imports"
-    )
-}
-
-/// Orders items within a chapter foundation-first: types/traits -> callees -> callers.
-fn order_component_topologically(comp: &mut Vec<ItemId>, items: &[ReviewItem]) {
-    let comp_set: HashSet<ItemId> = comp.iter().copied().collect();
-    // Foundation-first: if A calls B (`B` is in `A.callees`), read `B` before `A`
-    let mut in_deg: HashMap<ItemId, usize> = comp.iter().map(|&id| (id, 0)).collect();
-    let mut dependents: HashMap<ItemId, Vec<ItemId>> = HashMap::new();
-
-    for &id in comp.iter() {
-        for &callee in &items[id].callees {
-            if comp_set.contains(&callee) && callee != id {
-                *in_deg.entry(id).or_default() += 1;
-                dependents.entry(callee).or_default().push(id);
-            }
-        }
-    }
-
-    let mut ready: Vec<ItemId> = in_deg
-        .iter()
-        .filter(|&(_, &deg)| deg == 0)
-        .map(|(&id, _)| id)
-        .collect();
-    let sort_key = |id: ItemId| {
-        let it = &items[id];
-        (
-            kind_priority(it.kind),
-            std::cmp::Reverse(importance_score(it)),
-            it.qualified_name.as_str(),
-        )
-    };
-    ready.sort_by_key(|&id| sort_key(id));
-
-    let mut result = Vec::with_capacity(comp.len());
-    let mut placed: HashSet<ItemId> = HashSet::new();
-
-    while !ready.is_empty() {
-        let cur = ready.remove(0);
-        if !placed.insert(cur) {
-            continue;
-        }
-        result.push(cur);
-        if let Some(deps) = dependents.get(&cur) {
-            let mut added = false;
-            for &d in deps {
-                if let Some(deg) = in_deg.get_mut(&d) {
-                    *deg = deg.saturating_sub(1);
-                    if *deg == 0 && !placed.contains(&d) {
-                        ready.push(d);
-                        added = true;
-                    }
-                }
-            }
-            if added {
-                ready.sort_by_key(|&id| sort_key(id));
-            }
-        }
-    }
-
-    // Append any cycle participants in deterministic priority order
-    let mut remaining: Vec<ItemId> = comp
-        .iter()
-        .copied()
-        .filter(|id| !placed.contains(id))
-        .collect();
-    remaining.sort_by_key(|&id| sort_key(id));
-    result.extend(remaining);
-
-    *comp = result;
 }
 
 /// Strips inline `//` comments, char literals (`'"'`), and string literals from a single Rust line.
@@ -1948,7 +1569,9 @@ fn importance_score(item: &ReviewItem) -> usize {
     }
     score += item.hazards.len() * 18;
     score += item.callers.len() * 12;
-    score += item.unchanged_callers.len() * 8;
+    if item.breaks_callers() {
+        score += item.unchanged_callers.len() * 8;
+    }
     score += item.callees.len() * 3;
     score += (item.additions + item.deletions).min(80) / 4;
     score
@@ -1974,7 +1597,9 @@ fn compute_stats(
         crates.insert(item.crate_name.clone());
         total_additions += item.additions;
         total_deletions += item.deletions;
-        unchanged_caller_hits += item.unchanged_callers.len();
+        if item.breaks_callers() {
+            unchanged_caller_hits += item.unchanged_callers.len();
+        }
         if !item.hazards.is_empty() {
             hazard_items += 1;
         }
@@ -2072,12 +1697,19 @@ mod tests {
                 emphasized_spans: vec![],
             },
         ];
-        let chips = detect_hazards("steel-core/src/store.rs", false, false, &diff);
+        let chips = detect_hazards("steel-core/src/store.rs", false, false, &diff, &diff);
         let kinds: Vec<HazardKind> = chips.iter().map(|c| c.kind).collect();
         assert!(!kinds.contains(&HazardKind::Unsafe)); // context line, not added!
         assert!(kinds.contains(&HazardKind::PanicPath));
         assert!(kinds.contains(&HazardKind::ErrorSwallowed));
         assert!(kinds.contains(&HazardKind::PersistenceIo));
+    }
+
+    #[test]
+    fn flags_awaits_only_while_a_guard_is_alive() {
+        let src = "async fn go() {\n    {\n        let a = x.lock();\n        a.push(1);\n    }\n    first().await;\n    let mut b = y.write();\n    second(&b).await;\n    drop(b);\n    third().await;\n}";
+        let (_, full, ..) = compute_symbol_diff("", src, 1, 1);
+        assert_eq!(guards_held_across_await(&full), [(8, "b".to_string())]);
     }
 
     #[test]
@@ -2135,6 +1767,7 @@ fn encode_chunk(data: &ChunkData) -> bool {
             base_ref: None,
             head_ref: None,
             title: "test".into(),
+            description: None,
         };
 
         let map = analyze_diff(
@@ -2160,7 +1793,7 @@ fn encode_chunk(data: &ChunkData) -> bool {
         assert!(write.callees.contains(&chunk.id));
         assert!(encode.callers.contains(&write.id));
         assert!(chunk.reading_rank < encode.reading_rank);
-        assert!(!map.deterministic_chapters.is_empty());
+        assert!(!map.stories.is_empty());
     }
 
     #[test]
@@ -2214,6 +1847,7 @@ fn encode_chunk(data: &ChunkData) -> bool {
             base_ref: None,
             head_ref: None,
             title: "move-test".into(),
+            description: None,
         };
 
         let map = analyze_diff(

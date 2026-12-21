@@ -93,7 +93,7 @@ impl LanguageAdapter for GenericFallbackAdapter {
             source: source.to_string(),
             code_tokens: norm.clone(),
             normalized_body: norm,
-            references: Vec::new(),
+            refs: Vec::new(),
             impl_target_type: None,
             is_test: false,
         }]

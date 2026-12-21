@@ -34,7 +34,15 @@ enum ResolvedMode {
 
 pub fn load_git_diff(opts: &GitLoadOptions) -> Result<(DiffTarget, Vec<RawFileDiff>)> {
     let repo_root = resolve_repo_root(&opts.repo_path)?;
-    let (mode, spec, title) = resolve_mode(&repo_root, opts)?;
+    let pull = opts.target.as_deref().and_then(|t| pr_reference(&repo_root, t));
+    let (mode, spec, title, description) = match pull {
+        Some(pr) => resolve_pull_request(&repo_root, &pr)?,
+        None => {
+            let (mode, spec, title) = resolve_mode(&repo_root, opts)?;
+            let description = describe(&repo_root, &mode, &spec);
+            (mode, spec, title, description)
+        }
+    };
 
     let (base_ref, head_ref) = match &mode {
         ResolvedMode::WorkingTree { base } => (Some(base.clone()), None),
@@ -56,6 +64,7 @@ pub fn load_git_diff(opts: &GitLoadOptions) -> Result<(DiffTarget, Vec<RawFileDi
         base_ref,
         head_ref,
         title,
+        description,
     };
 
     Ok((target, files))
@@ -80,51 +89,25 @@ pub fn git_grep_rust_symbols(
         return Ok(Vec::new());
     }
 
-    let mut args: Vec<String> = vec![
-        "-c".into(),
-        "core.quotePath=false".into(),
-        "grep".into(),
-        "-n".into(),
-        "-w".into(),
-        "-F".into(),
-        "-I".into(),
-        "--no-color".into(),
-    ];
-
-    for sym in symbols {
-        args.push("-e".into());
-        args.push(sym.clone());
+    // One alternation scans once; a pattern per symbol makes git rescan every line per symbol
+    let any = symbols.join("|");
+    let mut out = git_grep(target, &["-P", "-e", &format!(r"\b(?:{any})\b")])?;
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        // Git built without PCRE
+        out = git_grep(target, &["-w", "-E", "-e", &format!("({any})")])?;
     }
-
-    let strip_rev_prefix = match target.head_ref.as_deref() {
-        None => false,
-        Some(":INDEX") => {
-            args.push("--cached".into());
-            false
-        }
-        Some(rev) => {
-            args.push(rev.to_string());
-            true
-        }
-    };
-
-    args.push("--".into());
-    args.push("*.rs".into());
-
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let out = Command::new("git")
-        .current_dir(&target.repo_root)
-        .args(&arg_refs)
-        .output()
-        .context("failed to run git grep")?;
-
     // Exit code 1 means "no matches", which is not an error.
-    if !out.status.success() && out.status.code() != Some(1) {
+    if !matches!(out.status.code(), Some(0 | 1)) {
         let stderr = String::from_utf8_lossy(&out.stderr);
         bail!("git grep failed: {}", stderr.trim());
     }
+    Ok(parse_grep_output(target, &out.stdout))
+}
 
-    let stdout = String::from_utf8_lossy(&out.stdout);
+fn parse_grep_output(target: &DiffTarget, stdout: &[u8]) -> Vec<(String, usize, String)> {
+    let strip_rev_prefix = !matches!(target.head_ref.as_deref(), None | Some(":INDEX"));
+
+    let stdout = String::from_utf8_lossy(stdout);
     let mut results = Vec::new();
     for line in stdout.lines() {
         // Format:
@@ -151,12 +134,169 @@ pub fn git_grep_rust_symbols(
         results.push((path.to_string(), line_no, text.to_string()));
     }
 
-    Ok(results)
+    results
+}
+
+/// Finds `fn name`, `struct name`, … at the target revision as `(path, line, name)`.
+pub fn git_grep_definitions(
+    target: &DiffTarget,
+    names: &[String],
+) -> Result<Vec<(String, usize, String)>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let keywords = "fn|struct|enum|union|trait|type|const|static|macro_rules!";
+    let pattern = format!("({keywords})[[:space:]]+({})", names.join("|"));
+    let out = git_grep(target, &["-w", "-E", "-e", &pattern])?;
+    let hits = parse_grep_output(target, &out.stdout);
+    Ok(hits
+        .into_iter()
+        .filter_map(|(path, line, text)| {
+            let mut words = text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '!');
+            let is_keyword = |w: &str| keywords.split('|').any(|k| k == w);
+            while let Some(word) = words.next() {
+                if is_keyword(word) {
+                    let name = words.next()?;
+                    if names.iter().any(|n| n == name) {
+                        return Some((path, line, name.to_string()));
+                    }
+                }
+            }
+            None
+        })
+        .collect())
+}
+
+fn git_grep(target: &DiffTarget, pattern: &[&str]) -> Result<std::process::Output> {
+    let mut cmd = Command::new("git");
+    cmd.current_dir(&target.repo_root)
+        .args(["-c", "core.quotePath=false", "grep", "-n", "-I", "--no-color"])
+        .args(pattern);
+    match target.head_ref.as_deref() {
+        None => {}
+        Some(":INDEX") => {
+            cmd.arg("--cached");
+        }
+        Some(rev) => {
+            cmd.arg(rev);
+        }
+    }
+    cmd.args(["--", "*.rs"])
+        .output()
+        .context("failed to run git grep")
 }
 
 fn resolve_repo_root(path: &Path) -> Result<PathBuf> {
     let out = run_git(path, &["rev-parse", "--show-toplevel"])?;
     Ok(PathBuf::from(out.trim()))
+}
+
+/// Recognizes `#123`, `pr/123`, a GitHub PR URL, or a bare number that isn't a git ref.
+/// Returns the form `gh pr view` accepts.
+fn pr_reference(repo: &Path, target: &str) -> Option<String> {
+    let target = target.trim();
+    if target.starts_with("https://") && target.contains("/pull/") {
+        return Some(target.to_string());
+    }
+    let explicit = ["#", "pr/", "pr:", "PR/"]
+        .iter()
+        .find_map(|p| target.strip_prefix(p));
+    let number = explicit.unwrap_or(target);
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let is_ref = || run_git(repo, &["rev-parse", "--verify", "--quiet", target]).is_ok();
+    (explicit.is_some() || !is_ref()).then(|| number.to_string())
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PullRequest {
+    number: u64,
+    title: String,
+    body: String,
+    url: String,
+    base_ref_name: String,
+    base_ref_oid: String,
+    head_ref_oid: String,
+}
+
+/// Loads a PR as `merge-base..head`, fetching its commits without touching branches or worktree.
+fn resolve_pull_request(
+    repo: &Path,
+    pr: &str,
+) -> Result<(ResolvedMode, String, String, Option<String>)> {
+    let out = Command::new("gh")
+        .current_dir(repo)
+        .args(["pr", "view", pr, "--json"])
+        .arg("number,title,body,url,baseRefName,baseRefOid,headRefOid")
+        .output()
+        .context("loading a pull request needs the GitHub CLI (`gh`)")?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        bail!("could not load PR {pr}: {}", stderr.trim());
+    }
+    let info: PullRequest =
+        serde_json::from_slice(&out.stdout).context("unexpected `gh pr view` output")?;
+
+    let have = |oid: &str| run_git(repo, &["cat-file", "-e", &format!("{oid}^{{commit}}")]).is_ok();
+    if !have(&info.head_ref_oid) || !have(&info.base_ref_oid) {
+        let remote = remote_for(repo, &info.url);
+        let head = format!("refs/pull/{}/head", info.number);
+        let fetch = ["fetch", "--quiet", "--no-tags", &remote, &head, &info.base_ref_name];
+        run_git(repo, &fetch)?;
+    }
+    let base = run_git(repo, &["merge-base", &info.base_ref_oid, &info.head_ref_oid])
+        .context("PR branch shares no history with its base")?;
+
+    let body = info.body.replace("\r\n", "\n");
+    Ok((
+        ResolvedMode::Range {
+            base: base.trim().to_string(),
+            head: info.head_ref_oid,
+        },
+        format!("#{}", info.number),
+        format!("#{} {}", info.number, info.title),
+        (!body.trim().is_empty()).then(|| body.trim().to_string()),
+    ))
+}
+
+/// The configured remote for the repository a PR lives in, so its credentials are reused.
+fn remote_for(repo: &Path, pr_url: &str) -> String {
+    let repo_url = pr_url.split("/pull/").next().unwrap_or(pr_url);
+    let slug = repo_url
+        .trim_start_matches("https://")
+        .split_once('/')
+        .map_or(repo_url, |(_, slug)| slug)
+        .to_ascii_lowercase();
+    let remotes = run_git(repo, &["remote", "-v"]).unwrap_or_default();
+    remotes
+        .lines()
+        .filter_map(|line| {
+            let mut parts = line.split_whitespace();
+            Some((parts.next()?, parts.next()?.to_ascii_lowercase()))
+        })
+        .find(|(_, url)| {
+            let url = url.trim_end_matches(".git");
+            url.ends_with(&format!("/{slug}")) || url.ends_with(&format!(":{slug}"))
+        })
+        .map_or_else(|| repo_url.to_string(), |(name, _)| name.to_string())
+}
+
+/// The author's explanation: a commit's message body, or the commit list of a range.
+fn describe(repo: &Path, mode: &ResolvedMode, spec: &str) -> Option<String> {
+    let text = match mode {
+        ResolvedMode::Range { base, head } if spec.contains("..") => run_git(
+            repo,
+            &["log", "--no-merges", "--max-count=60", "--format=- `%h` %s", &format!("{base}..{head}")],
+        ),
+        ResolvedMode::Range { head, .. } | ResolvedMode::RootCommit { head } => {
+            run_git(repo, &["show", "-s", "--format=%b", head])
+        }
+        ResolvedMode::WorkingTree { .. } | ResolvedMode::Staged { .. } => return None,
+    };
+    let text = text.ok()?;
+    (!text.trim().is_empty()).then(|| text.trim().to_string())
 }
 
 fn has_valid_head(repo: &Path) -> bool {

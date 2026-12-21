@@ -1,11 +1,16 @@
 mod ai;
 mod analyze;
+mod define;
+mod flow;
 mod git;
+mod graph;
 mod lang;
 mod model;
+mod outline;
 mod state_store;
 mod tui;
 
+use std::io::{self, Write};
 use std::path::PathBuf;
 
 use anyhow::Result;
@@ -14,7 +19,6 @@ use clap::{Parser, ValueEnum};
 use crate::ai::AiBackendKind;
 use crate::analyze::{AnalyzeOptions, analyze_diff};
 use crate::git::{GitLoadOptions, load_git_diff};
-use crate::model::{ImpactCategory, ReviewMap};
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliAiBackend {
@@ -42,7 +46,7 @@ impl From<CliAiBackend> for AiBackendKind {
     about = "Code-first semantic diff mapper and TUI for reviewing Rust & AI-assisted PRs"
 )]
 struct Cli {
-    /// Git commit, ref, or range (e.g. HEAD, 46bd4bf470, master..HEAD, master...HEAD, working, staged)
+    /// What to review: a PR (123, #123, pr/123, URL), commit, range (master...HEAD), working, or staged
     target: Option<String>,
 
     /// Path to the git repository (defaults to current directory)
@@ -57,9 +61,13 @@ struct Cli {
     #[arg(long, value_enum, default_value_t = CliAiBackend::Auto)]
     ai: CliAiBackend,
 
-    /// Print the semantic review map to stdout instead of launching the TUI
+    /// Print the change as call-ordered stories instead of launching the TUI
     #[arg(long)]
     dump: bool,
+
+    /// With --dump, include each step's diff
+    #[arg(long, requires = "dump")]
+    code: bool,
 
     /// Output the full analyzed review map as JSON
     #[arg(long)]
@@ -68,10 +76,6 @@ struct Cli {
     /// Skip scanning unchanged repository files for blast-radius callers
     #[arg(long)]
     no_blast_radius: bool,
-
-    /// Maximum items per category shown in --dump mode
-    #[arg(long, default_value_t = 12)]
-    limit: usize,
 }
 
 fn main() -> Result<()> {
@@ -93,109 +97,20 @@ fn main() -> Result<()> {
     );
 
     if cli.json {
-        println!("{}", serde_json::to_string_pretty(&map)?);
-        return Ok(());
+        return print(&serde_json::to_string_pretty(&map)?);
     }
 
     if cli.dump {
-        print_dump(&map, cli.limit);
-        return Ok(());
+        return print(&outline::render(&map, cli.code));
     }
 
     tui::run_tui(map, cli.ai.into())
 }
 
-fn print_dump(map: &ReviewMap, limit: usize) {
-    println!(
-        "review-mapper :: {} ({})",
-        map.target.title, map.target.spec
-    );
-    println!(
-        "  files: {} | items: {} | git +{}/-{} (items +{}/-{}) | hazards: {} | edges: {} | chapters: {} | blast hits: {}",
-        map.stats.total_files,
-        map.stats.total_items,
-        map.stats.git_additions,
-        map.stats.git_deletions,
-        map.stats.total_additions,
-        map.stats.total_deletions,
-        map.stats.hazard_items,
-        map.edges.len(),
-        map.deterministic_chapters.len(),
-        map.stats.unchanged_caller_hits
-    );
-    println!("  crates: {}", map.stats.crates_touched.join(", "));
-    println!();
-
-    for cat in ImpactCategory::all() {
-        let items: Vec<_> = map
-            .reading_order
-            .iter()
-            .filter_map(|&id| map.item(id))
-            .filter(|i| i.category == cat)
-            .collect();
-        if items.is_empty() {
-            continue;
-        }
-        println!("=== {} ({}) ===", cat.title(), items.len());
-        for item in items.iter().take(limit) {
-            let vis = item.visibility.label();
-            let vis_pad = if vis.is_empty() {
-                String::new()
-            } else {
-                format!("{vis} ")
-            };
-            let links = format!(
-                "←{} →{}{}{}",
-                item.callers.len(),
-                item.callees.len(),
-                if item.covering_tests.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ✓{}t", item.covering_tests.len())
-                },
-                if item.unchanged_callers.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ⚠{} ext", item.unchanged_callers.len())
-                }
-            );
-            let container = item
-                .container
-                .as_deref()
-                .map(|c| format!("{c}::"))
-                .unwrap_or_default();
-            let hazard_tags = if item.hazards.is_empty() {
-                String::new()
-            } else {
-                let tags: Vec<&str> = item.hazards.iter().map(|h| h.kind.badge()).collect();
-                format!(" [{}]", tags.join(","))
-            };
-            println!(
-                "  [{:>3}] {:<6} {}{}{}{}  (+{}/-{})  [{}]  {}",
-                item.change_kind.badge(),
-                item.kind.short_tag(),
-                vis_pad,
-                container,
-                item.name,
-                hazard_tags,
-                item.additions,
-                item.deletions,
-                item.crate_name,
-                links
-            );
-            if !item.signals.is_empty() {
-                println!("        signals: {}", item.signals.join("; "));
-            }
-            if let Some(first_ext) = item.unchanged_callers.first() {
-                println!(
-                    "        blast:   {}:{}  {}",
-                    first_ext.file_path, first_ext.line, first_ext.snippet
-                );
-            }
-        }
-        if items.len() > limit {
-            println!("  ... and {} more", items.len() - limit);
-        }
-        println!();
+/// Prints without panicking when the reader (`head`, `less`) closes the pipe early.
+fn print(text: &str) -> Result<()> {
+    match writeln!(io::stdout().lock(), "{text}") {
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        other => Ok(other?),
     }
 }

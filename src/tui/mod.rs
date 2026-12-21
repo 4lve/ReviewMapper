@@ -1,6 +1,8 @@
+pub mod doc;
 pub mod highlight;
 pub mod markdown;
 pub mod state;
+pub mod story;
 pub mod ui;
 
 use std::env;
@@ -25,6 +27,7 @@ use ratatui::widgets::ListState;
 use crate::ai::{
     AiBackendKind, AsyncBridge, WorkerEvent, build_interactive_handoff_prompt, create_backend,
 };
+use crate::define::DefinitionBody;
 use crate::model::ReviewMap;
 use crate::state_store::save_cached_concepts;
 use crate::tui::state::{
@@ -360,6 +363,9 @@ fn handle_key(
     key: KeyEvent,
 ) -> Option<ExternalAction> {
     app.status_toast = None;
+    if !app.ai_clustering {
+        app.ai_status_msg = None;
+    }
 
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.should_quit = true;
@@ -391,6 +397,14 @@ fn handle_key(
         }
         ModalState::Links { .. } => {
             handle_links_modal_key(app, key);
+            return None;
+        }
+        ModalState::Peek { .. } => return handle_peek_key(app, key),
+        ModalState::Description { scroll } => {
+            match key.code {
+                KeyCode::Esc | KeyCode::Char('q' | 'i') => app.modal = ModalState::None,
+                other => scroll_modal(scroll, other),
+            }
             return None;
         }
         ModalState::HerdrSend { .. } => {
@@ -547,11 +561,11 @@ fn handle_key(
             }
         }
         KeyCode::Char('1') => {
-            app.group_mode = GroupMode::Impact;
+            app.group_mode = GroupMode::Flow;
             app.rebuild_rows();
         }
         KeyCode::Char('2') => {
-            app.group_mode = GroupMode::Chapters;
+            app.group_mode = GroupMode::Impact;
             app.rebuild_rows();
         }
         KeyCode::Char('3') => {
@@ -638,8 +652,7 @@ fn handle_key(
             }
         }
         KeyCode::Char('e') => {
-            app.expand_full_symbol = !app.expand_full_symbol;
-            app.code_scroll = 0;
+            app.toggle_full_context();
         }
         KeyCode::Char('h') | KeyCode::Left => {
             app.pan_code_horizontal(-8);
@@ -665,13 +678,14 @@ fn handle_key(
         KeyCode::Char(']') => app.navigate_forward(),
         KeyCode::Char('o') => {
             return match &app.code_view {
-                Some(CodeViewTarget::Item(id)) => app.map.item(*id).map(|it| {
-                    let line = it.new_line_range.or(it.old_line_range).map(|(s, _)| s).unwrap_or(1);
-                    ExternalAction::OpenEditor {
-                        path: app.map.target.repo_root.join(&it.file_path),
-                        line,
-                    }
-                }),
+                Some(CodeViewTarget::Story) => {
+                    app.current_item_id().and_then(|id| app.map.item(id)).map(|it| {
+                        ExternalAction::OpenEditor {
+                            path: app.map.target.repo_root.join(&it.file_path),
+                            line: app.cursor_file_line().unwrap_or(it.start_line()),
+                        }
+                    })
+                }
                 Some(CodeViewTarget::ConceptOverview(ci)) => app
                     .ai
                     .as_ref()
@@ -782,8 +796,17 @@ fn handle_key(
             FocusPane::AiDrawer => {
                 app.ai_input_active = true;
             }
-            FocusPane::Code => {}
+            FocusPane::Code => app.activate_cursor(),
         },
+        KeyCode::Char('J') => app.jump_step(true),
+        KeyCode::Char('K') => app.jump_step(false),
+        KeyCode::Char('i') if !app.ai_drawer_open => {
+            if app.map.target.description.is_some() {
+                app.modal = ModalState::Description { scroll: 0 };
+            } else {
+                app.status_toast = Some("This change has no description".into());
+            }
+        }
         KeyCode::Char('i') if app.ai_drawer_open => {
             app.ai_input_active = true;
             app.focus = FocusPane::AiDrawer;
@@ -791,6 +814,62 @@ fn handle_key(
         _ => {}
     }
 
+    None
+}
+
+/// Moves a modal's scroll offset; rendering clamps it to the content.
+fn scroll_modal(scroll: &mut usize, key: KeyCode) {
+    let delta = match key {
+        KeyCode::Char('j') | KeyCode::Down => 1,
+        KeyCode::Char('k') | KeyCode::Up => -1,
+        KeyCode::PageDown | KeyCode::Char(' ') => 15,
+        KeyCode::PageUp => -15,
+        _ => 0,
+    };
+    *scroll = scroll.saturating_add_signed(delta);
+}
+
+fn handle_peek_key(app: &mut AppState, key: KeyEvent) -> Option<ExternalAction> {
+    let ModalState::Peek {
+        definitions,
+        index,
+        scroll,
+    } = &mut app.modal
+    else {
+        return None;
+    };
+    let count = definitions.len();
+    match key.code {
+        KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace | KeyCode::Char('[') => {
+            app.modal = ModalState::None;
+        }
+        KeyCode::Tab | KeyCode::Char('l') | KeyCode::Right => {
+            *index = (*index + 1) % count;
+            *scroll = 0;
+        }
+        KeyCode::BackTab | KeyCode::Char('h') | KeyCode::Left => {
+            *index = (*index + count - 1) % count;
+            *scroll = 0;
+        }
+        KeyCode::Enter => {
+            if let DefinitionBody::Changed(id) = definitions[*index].body {
+                app.modal = ModalState::None;
+                app.jump_to_item(id, true);
+            }
+        }
+        KeyCode::Char('o') => {
+            let def = &definitions[*index];
+            let line = match &def.body {
+                DefinitionBody::Changed(id) => app.map.items[*id].start_line(),
+                DefinitionBody::Unchanged(lines) => lines.first().map_or(1, |(n, _)| *n),
+            };
+            return Some(ExternalAction::OpenEditor {
+                path: app.map.target.repo_root.join(&def.file_path),
+                line,
+            });
+        }
+        other => scroll_modal(scroll, other),
+    }
     None
 }
 
