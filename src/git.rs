@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::env;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -6,7 +7,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
-use crate::model::{DiffTarget, FileStatus, RawFileDiff, RawHunk};
+use crate::model::{DiffTarget, OtherBase, FileStatus, RawFileDiff, RawHunk};
 
 /// Empty git tree SHA used when diffing root commits or unborn HEADs.
 const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -58,8 +59,14 @@ pub fn load_git_diff(opts: &GitLoadOptions) -> Result<(DiffTarget, Vec<RawFileDi
         files.extend(untracked);
     }
 
+    let other_base = match &mode {
+        ResolvedMode::Range { base, head } => other_base(&repo_root, &spec, base, head),
+        _ => None,
+    };
+
     let target = DiffTarget {
         repo_root,
+        other_base,
         spec,
         base_ref,
         head_ref,
@@ -68,6 +75,78 @@ pub fn load_git_diff(opts: &GitLoadOptions) -> Result<(DiffTarget, Vec<RawFileDi
     };
 
     Ok((target, files))
+}
+
+/// Whether the working tree is on the reviewed commit, local edits aside.
+pub fn head_is_checked_out(target: &DiffTarget) -> bool {
+    let Some(head) = target.head_ref.as_deref().filter(|h| *h != ":INDEX") else {
+        return true;
+    };
+    run_git(&target.repo_root, &["rev-parse", "HEAD"]).is_ok_and(|h| h.trim() == head)
+}
+
+/// A directory holding the reviewed version of the code: the repository itself when that's what is
+/// checked out, otherwise an exported copy, so tools reading files never see another branch.
+pub fn reviewed_checkout(target: &DiffTarget) -> Result<PathBuf> {
+    const KEPT: usize = 3;
+    let root = &target.repo_root;
+    let Some(head) = target.head_ref.as_deref().filter(|h| *h != ":INDEX") else {
+        return Ok(root.clone());
+    };
+    let status = ["status", "--porcelain", "--untracked-files=no"];
+    let clean = run_git(root, &status).is_ok_and(|s| s.trim().is_empty());
+    if clean && head_is_checked_out(target) {
+        return Ok(root.clone());
+    }
+
+    let cache = env::var_os("XDG_CACHE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| Path::new(&h).join(".cache")))
+        .unwrap_or_else(env::temp_dir)
+        .join("review-mapper");
+    let dir = cache.join(head);
+    if dir.is_dir() {
+        return Ok(dir);
+    }
+    fs::create_dir_all(&cache)?;
+
+    // Oldest copies go first; each is a full source tree
+    let mut copies: Vec<_> = fs::read_dir(&cache)?
+        .flatten()
+        .filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path())))
+        .collect();
+    copies.sort();
+    let excess = (copies.len() + 1).saturating_sub(KEPT);
+    for (_, old) in copies.into_iter().take(excess) {
+        let _ = fs::remove_dir_all(old);
+    }
+
+    let partial = cache.join(format!("{head}.{}", std::process::id()));
+    fs::create_dir_all(&partial)?;
+    let mut archive = Command::new("git")
+        .current_dir(root)
+        .args(["archive", "--format=tar", head])
+        .stdout(Stdio::piped())
+        .spawn()
+        .context("failed to run git archive")?;
+    let tar = archive.stdout.take().context("git archive has no output")?;
+    let unpacked = Command::new("tar")
+        .arg("-xf")
+        .arg("-")
+        .arg("-C")
+        .arg(&partial)
+        .stdin(tar)
+        .status()
+        .context("failed to run tar")?;
+    if !archive.wait()?.success() || !unpacked.success() {
+        let _ = fs::remove_dir_all(&partial);
+        bail!("could not export {head} for the AI to read");
+    }
+    // Another instance may have finished first; its copy is identical
+    if fs::rename(&partial, &dir).is_err() {
+        let _ = fs::remove_dir_all(&partial);
+    }
+    Ok(dir)
 }
 
 /// Reads a single file at `head_ref` (git commit, `:INDEX`, or working tree when `head_ref` is `None`).
@@ -135,6 +214,26 @@ fn parse_grep_output(target: &DiffTarget, stdout: &[u8]) -> Vec<(String, usize, 
     }
 
     results
+}
+
+/// Finds every `fn name` at the target revision as `(path, line, name)`.
+pub fn git_grep_functions(
+    target: &DiffTarget,
+    names: &[String],
+) -> Result<Vec<(String, usize, String)>> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pattern = format!(r"\bfn (?:{})\b", names.join("|"));
+    let out = git_grep(target, &["-P", "-e", &pattern])?;
+    let hits = parse_grep_output(target, &out.stdout).into_iter();
+    Ok(hits
+        .filter_map(|(path, line, text)| {
+            let (_, after) = text.split_once("fn ")?;
+            let end = after.find(|c: char| !c.is_ascii_alphanumeric() && c != '_');
+            Some((path, line, after[..end.unwrap_or(after.len())].to_string()))
+        })
+        .collect())
 }
 
 /// Finds `fn name`, `struct name`, … at the target revision as `(path, line, name)`.
@@ -299,6 +398,96 @@ fn describe(repo: &Path, mode: &ResolvedMode, spec: &str) -> Option<String> {
     (!text.trim().is_empty()).then(|| text.trim().to_string())
 }
 
+/// The repository's main branch, preferring what the remote calls its default.
+fn default_branch(repo: &Path) -> Option<String> {
+    let remote = run_git(repo, &["symbolic-ref", "--short", "refs/remotes/origin/HEAD"])
+        .ok()
+        .map(|s| s.trim().to_string());
+    let local = remote
+        .as_deref()
+        .and_then(|r| r.strip_prefix("origin/"))
+        .map(str::to_string);
+    let exists = |b: &String| {
+        run_git(repo, &["rev-parse", "--verify", "--quiet", &format!("{b}^{{commit}}")]).is_ok()
+    };
+    // A stale local copy would show other people's merged work as part of the branch
+    let mut names = [remote, local]
+        .into_iter()
+        .flatten()
+        .chain(["main", "master"].map(String::from));
+    names.find(exists)
+}
+
+/// The closest branch that `head` contains and `base` doesn't: what this branch is stacked on.
+fn stacked_on(repo: &Path, base: &str, head: &str) -> Option<String> {
+    let head = run_git(repo, &["rev-parse", &format!("{head}^{{commit}}")]).ok()?;
+    let head = head.trim();
+    let listed = run_git(
+        repo,
+        &[
+            "for-each-ref",
+            "--format=%(objectname) %(refname:short)",
+            &format!("--merged={head}"),
+            &format!("--no-merged={base}"),
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )
+    .ok()?;
+    listed
+        .lines()
+        .filter_map(|l| l.split_once(' '))
+        .filter(|(oid, name)| *oid != head && !name.ends_with("/HEAD"))
+        .filter_map(|(oid, name)| {
+            let ahead = run_git(repo, &["rev-list", "--count", &format!("{oid}..{head}")]).ok()?;
+            Some((ahead.trim().parse::<usize>().ok()?, name.to_string()))
+        })
+        .min_by_key(|(ahead, _)| *ahead)
+        .map(|(_, name)| name)
+}
+
+/// Offers the parent branch when the diff repeats its changes, or the main branch when it doesn't.
+fn other_base(repo: &Path, spec: &str, base: &str, head: &str) -> Option<OtherBase> {
+    let is_branch_review = spec.contains("...") || spec.starts_with('#');
+    if !is_branch_review {
+        return None;
+    }
+    let tip = spec.split_once("...").map_or(head, |(_, tip)| tip);
+    let tip = if tip.is_empty() { "HEAD" } else { tip };
+    if let Some(branch) = stacked_on(repo, base, head) {
+        return Some(OtherBase {
+            spec: format!("{branch}...{tip}"),
+            branch,
+            included: true,
+        });
+    }
+    let main = default_branch(repo)?;
+    let main_base = run_git(repo, &["merge-base", &main, head]).ok()?;
+    (main_base.trim() != base).then(|| OtherBase {
+        spec: format!("{main}...{tip}"),
+        branch: main,
+        included: false,
+    })
+}
+
+/// A branch name means "what this branch adds": relative to the branch it's stacked on, if any.
+fn branch_review(repo: &Path, name: &str) -> Option<String> {
+    let is_branch = ["refs/heads/", "refs/remotes/"].iter().any(|prefix| {
+        run_git(repo, &["show-ref", "--verify", "--quiet", &format!("{prefix}{name}")]).is_ok()
+    });
+    let main = default_branch(repo)?;
+    if !is_branch || name == main || format!("origin/{name}") == main {
+        return None;
+    }
+    let ahead = run_git(repo, &["rev-list", "--count", &format!("{main}..{name}")]).ok()?;
+    if ahead.trim() == "0" {
+        return None;
+    }
+    let base = run_git(repo, &["merge-base", &main, name]).ok()?;
+    let parent = stacked_on(repo, base.trim(), name).unwrap_or(main);
+    Some(format!("{parent}...{name}"))
+}
+
 fn has_valid_head(repo: &Path) -> bool {
     run_git(repo, &["rev-parse", "--verify", "HEAD"]).is_ok()
 }
@@ -347,6 +536,9 @@ fn resolve_mode(repo: &Path, opts: &GitLoadOptions) -> Result<(ResolvedMode, Str
                 "Staged changes vs HEAD".to_string(),
             ));
         }
+
+        let branch = branch_review(repo, spec);
+        let spec = branch.as_deref().unwrap_or(spec);
 
         if let Some((left, right)) = spec.split_once("...") {
             let left = if left.is_empty() { "HEAD" } else { left };
@@ -411,6 +603,16 @@ fn resolve_mode(repo: &Path, opts: &GitLoadOptions) -> Result<(ResolvedMode, Str
                 "Working tree (unborn HEAD)".to_string()
             },
         ));
+    }
+
+    // On a clean feature branch, the branch is the change
+    let current = run_git(repo, &["symbolic-ref", "--short", "HEAD"]).unwrap_or_default();
+    if branch_review(repo, current.trim()).is_some() {
+        let opts = GitLoadOptions {
+            target: Some(current.trim().to_string()),
+            ..opts.clone()
+        };
+        return resolve_mode(repo, &opts);
     }
 
     let head = run_git(repo, &["rev-parse", "HEAD"])?.trim().to_string();
@@ -993,6 +1195,51 @@ fn parse_range_pair(s: &str) -> Option<(usize, usize)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stacked_branch_is_compared_with_the_one_below_it() {
+        let repo = env::temp_dir().join(format!("review-mapper-stack-{}", std::process::id()));
+        fs::create_dir_all(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let identity = ["-c", "user.name=t", "-c", "user.email=t@example.invalid"];
+            run_git(&repo, &[&identity, args].concat()).unwrap()
+        };
+        git(&["init", "-q", "-b", "master"]);
+        for (branch, file) in [("master", "a.rs"), ("lower", "b.rs"), ("upper", "c.rs")] {
+            if branch != "master" {
+                git(&["checkout", "-q", "-b", branch]);
+            }
+            fs::write(repo.join(file), "fn f() {}\n").unwrap();
+            git(&["add", "."]);
+            git(&["commit", "-q", "-m", file, "--no-gpg-sign"]);
+        }
+        let load = |spec: &str| {
+            let (target, files) = load_git_diff(&GitLoadOptions {
+                repo_path: repo.clone(),
+                target: Some(spec.into()),
+                staged: false,
+            })
+            .unwrap();
+            let names: Vec<_> = files.into_iter().filter_map(|f| f.new_path).collect();
+            (target, names)
+        };
+
+        let (alone, files) = load("upper");
+        assert_eq!(files, ["c.rs"]);
+        assert!(head_is_checked_out(&alone));
+        let other = alone.other_base.unwrap();
+        assert!(!other.included);
+
+        let (whole, files) = load(&other.spec);
+        assert_eq!(files, ["b.rs", "c.rs"]);
+        let back = whole.other_base.unwrap();
+        assert_eq!((back.branch.as_str(), back.included), ("lower", true));
+
+        let (lower, files) = load("lower");
+        assert_eq!(files, ["b.rs"]);
+        assert!(!head_is_checked_out(&lower));
+        fs::remove_dir_all(&repo).unwrap();
+    }
 
     #[test]
     fn parses_hunk_headers() {

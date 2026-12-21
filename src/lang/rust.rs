@@ -34,14 +34,18 @@ impl LanguageAdapter for RustAdapter {
             return Vec::new();
         };
 
-        let file_is_test = path.contains("/tests/")
-            || path.starts_with("tests/")
+        // Benches and examples exercise the change like tests do; they don't explain it
+        let file_is_test = ["tests/", "benches/", "examples/"]
+            .iter()
+            .any(|dir| path.starts_with(dir) || path.contains(&format!("/{dir}")))
             || path.ends_with("/tests.rs")
             || path.ends_with("_test.rs")
             || path.ends_with("_tests.rs");
 
         let mut ctx = ExtractCtx {
             source,
+            fields: field_types(tree.root_node(), source),
+            generics: generic_bounds(tree.root_node(), source),
             symbols: Vec::new(),
             key_counts: HashMap::new(),
         };
@@ -109,6 +113,9 @@ fn path_to_rust_module(rel: &str) -> String {
 
 struct ExtractCtx<'a> {
     source: &'a str,
+    fields: TypeNames,
+    /// Generic parameters by their first trait bound: `N: Noise` -> `Noise`.
+    generics: TypeNames,
     symbols: Vec<ExtractedSymbol>,
     key_counts: HashMap<String, usize>,
 }
@@ -121,6 +128,24 @@ impl<'a> ExtractCtx<'a> {
             base
         } else {
             format!("{base}#{}", *count)
+        }
+    }
+
+    /// Turns receiver names into receiver types where the function or file spells them out.
+    fn type_receivers(&self, function: Node, refs: &mut [RefSite]) {
+        let locals = local_types(function, self.source);
+        for site in refs {
+            let RefQual::Method(hint) = &site.qual else {
+                continue;
+            };
+            let (known, name) = match hint.strip_prefix('.') {
+                Some(field) => (self.fields.get(field), field),
+                None => (locals.get(hint), hint.as_str()),
+            };
+            site.qual = match known {
+                Some(ty) => RefQual::On(self.generics.get(ty).unwrap_or(ty).clone()),
+                None => RefQual::Method(name.to_string()),
+            };
         }
     }
 
@@ -785,7 +810,8 @@ impl<'a> ExtractCtx<'a> {
         };
         let local_key = self.unique_key(base_key);
 
-        let refs = collect_references(node, self.source, None);
+        let mut refs = collect_references(node, self.source, None);
+        self.type_receivers(node, &mut refs);
 
         self.symbols.push(ExtractedSymbol {
             local_key,
@@ -1125,7 +1151,7 @@ impl<'a> RefCollector<'a> {
         let name = self.text(node);
         // A qualifier disambiguates names like `new` that would be meaningless on their own
         let precise = match &qual {
-            RefQual::SelfType | RefQual::Path(_) => true,
+            RefQual::SelfType | RefQual::Path(_) | RefQual::On(_) => true,
             RefQual::Method(receiver) => !receiver.is_empty(),
             RefQual::Bare => false,
         };
@@ -1188,18 +1214,198 @@ impl<'a> RefCollector<'a> {
     }
 }
 
-/// `self.depth_grid` and `grid.lock()` name what they hold: `depth_grid`, `grid`.
+/// Names what a receiver holds: `grid.lock()` -> `grid`, `self.depth_grid` -> `.depth_grid`,
+/// `world.chunk_map()` -> `chunk_map`. The leading dot marks a field.
 fn receiver_hint(receiver: &str) -> String {
+    const SAME_VALUE: [&str; 16] = [
+        "lock", "read", "write", "borrow", "borrow_mut", "as_ref", "as_mut", "as_deref", "clone",
+        "unwrap", "expect", "upgrade", "load", "deref", "blocking_read", "blocking_write",
+    ];
     let mut rest = receiver.trim();
-    while let Some(inner) = rest.strip_suffix(')') {
-        let Some(open) = inner.rfind('(') else { break };
-        // Step over `.lock()`-like calls to the thing they're called on
-        rest = inner[..open].rsplit_once('.').map_or("", |(before, _)| before);
+    loop {
+        rest = rest.trim_end_matches(['?', ' ', '\n']);
+        rest = rest.strip_suffix(".await").unwrap_or(rest);
+        let Some(inner) = rest.strip_suffix(')') else {
+            break;
+        };
+        // The matching parenthesis, not the innermost one
+        let mut depth = 1;
+        let open = inner.char_indices().rev().find_map(|(i, c)| {
+            depth += i32::from(c == ')') - i32::from(c == '(');
+            (depth == 0).then_some(i)
+        });
+        let Some(open) = open else {
+            return String::new();
+        };
+        let callee = inner[..open].trim_end();
+        match callee.rsplit_once('.') {
+            Some((before, method)) if SAME_VALUE.contains(&method.trim()) => {
+                rest = before.trim_end();
+            }
+            _ => return last_ident(callee).to_string(),
+        }
     }
-    rest.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+    let name = last_ident(rest);
+    let is_field = rest[..rest.len() - name.len()].trim_end().ends_with('.');
+    format!("{}{name}", if is_field && !name.is_empty() { "." } else { "" })
+}
+
+fn last_ident(text: &str) -> &str {
+    text.rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
         .next()
         .unwrap_or("")
-        .to_string()
+}
+
+/// The type a method call on this type reaches: `&Arc<Mutex<World>>` -> `World`.
+fn receiver_type(node: Node, source: &str) -> Option<String> {
+    const TRANSPARENT: [&str; 16] = [
+        "Arc", "Rc", "Box", "Weak", "Option", "Result", "Cow", "Pin", "Mutex", "RwLock",
+        "SyncMutex", "SyncRwLock", "RefCell", "Ref", "RefMut", "OnceLock",
+    ];
+    let text = |n: Node| source[n.byte_range()].to_string();
+    match node.kind() {
+        "type_identifier" | "primitive_type" => Some(text(node)),
+        "scoped_type_identifier" => node.child_by_field_name("name").map(text),
+        "reference_type" => receiver_type(node.child_by_field_name("type")?, source),
+        "abstract_type" | "dynamic_type" => {
+            receiver_type(node.child_by_field_name("trait")?, source)
+        }
+        "generic_type" => {
+            let base = receiver_type(node.child_by_field_name("type")?, source)?;
+            if !TRANSPARENT.contains(&base.as_str()) {
+                return Some(base);
+            }
+            let args = node.child_by_field_name("type_arguments")?;
+            let mut cursor = args.walk();
+            args.named_children(&mut cursor)
+                .find(|c| c.kind() != "lifetime")
+                .and_then(|c| receiver_type(c, source))
+        }
+        _ => None,
+    }
+}
+
+/// Names with exactly one known type; conflicting or unknown types drop the name.
+#[derive(Default)]
+struct TypeNames(HashMap<String, Option<String>>);
+
+impl TypeNames {
+    fn add(&mut self, name: &str, ty: Option<String>) {
+        self.0
+            .entry(name.to_string())
+            .and_modify(|known| {
+                if *known != ty {
+                    *known = None;
+                }
+            })
+            .or_insert(ty);
+    }
+
+    fn get(&self, name: &str) -> Option<&String> {
+        self.0.get(name)?.as_ref()
+    }
+}
+
+/// Every struct field in the file by name.
+fn field_types(root: Node, source: &str) -> TypeNames {
+    let mut out = TypeNames::default();
+    walk(root, &mut |node| {
+        if node.kind() == "field_declaration" {
+            if let (Some(name), Some(ty)) = (
+                node.child_by_field_name("name"),
+                node.child_by_field_name("type"),
+            ) {
+                out.add(&source[name.byte_range()], receiver_type(ty, source));
+            }
+        }
+    });
+    out
+}
+
+/// `<N: Noise>` and `where N: Noise` anywhere in the file.
+fn generic_bounds(root: Node, source: &str) -> TypeNames {
+    let mut out = TypeNames::default();
+    walk(root, &mut |node| {
+        let name = match node.kind() {
+            "type_parameter" => node.child_by_field_name("name"),
+            "where_predicate" => node.child_by_field_name("left"),
+            _ => None,
+        };
+        let (Some(name), Some(bounds)) = (name, node.child_by_field_name("bounds")) else {
+            return;
+        };
+        let mut cursor = bounds.walk();
+        let first = bounds
+            .named_children(&mut cursor)
+            .find_map(|b| receiver_type(b, source));
+        out.add(&source[name.byte_range()], first);
+    });
+    out
+}
+
+/// Parameters and `let`s whose type is written down or obvious from `Type::new(..)`.
+fn local_types(function: Node, source: &str) -> TypeNames {
+    let mut out = TypeNames::default();
+    walk(function, &mut |node| {
+        if !matches!(node.kind(), "parameter" | "let_declaration") {
+            return;
+        }
+        let Some(pattern) = node.child_by_field_name("pattern") else {
+            return;
+        };
+        let name = source[pattern.byte_range()]
+            .trim_start_matches("mut ")
+            .trim();
+        let ty = match node.child_by_field_name("type") {
+            Some(ty) => receiver_type(ty, source),
+            None => node
+                .child_by_field_name("value")
+                .and_then(|v| constructed_type(v, source)),
+        };
+        out.add(name, ty);
+    });
+    out
+}
+
+/// `Foo::new(..)` and `Foo { .. }` -> `Foo`
+fn constructed_type(value: Node, source: &str) -> Option<String> {
+    let name = match value.kind() {
+        "struct_expression" => value.child_by_field_name("name")?,
+        "call_expression" => {
+            let function = value.child_by_field_name("function")?;
+            // `Foo::new(..).with_bar(..)` is still a `Foo`
+            if function.kind() == "field_expression" {
+                let step = function.child_by_field_name("field")?;
+                if !source[step.byte_range()].starts_with("with_") {
+                    return None;
+                }
+                return constructed_type(function.child_by_field_name("value")?, source);
+            }
+            let method = function.child_by_field_name("name")?;
+            let method = &source[method.byte_range()];
+            let builds = ["new", "with", "from", "default", "open", "empty"]
+                .iter()
+                .any(|p| method.starts_with(p));
+            if function.kind() != "scoped_identifier" || !builds {
+                return None;
+            }
+            function.child_by_field_name("path")?
+        }
+        _ => return None,
+    };
+    let text = source[name.byte_range()].split('<').next()?;
+    let last = text.trim_end_matches(':').rsplit("::").next()?.trim();
+    let is_type = last.starts_with(|c: char| c.is_ascii_uppercase()) && last != "Self";
+    is_type.then(|| last.to_string())
+}
+
+fn walk<'t>(root: Node<'t>, visit: &mut impl FnMut(Node<'t>)) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        visit(node);
+        let mut cursor = node.walk();
+        stack.extend(node.children(&mut cursor));
+    }
 }
 
 fn path_qualifier(path: &str) -> RefQual {
@@ -1513,6 +1719,21 @@ mod tests {
         assert_eq!(seen[pos("MAX_POWER")].1, 2);
         assert_eq!(seen[pos("helper")].1, 3);
         assert!(syms[0].refs.iter().any(|r| r.name == "area" && r.qual == RefQual::Path("Shape".into())));
+    }
+
+    #[test]
+    fn receivers_carry_the_type_the_code_spells_out() {
+        let src = "struct S { grid: Arc<Mutex<Grid>> }\nimpl S {\n    fn go(&self, w: &Arc<World>, other: Thing, n: &N) where N: Noise {\n        n.find_f();\n        let mut b = Buffer::new(1);\n        self.grid.lock().find_a();\n        w.find_b();\n        b.find_c();\n        w.chunk_map().find_d();\n        let other = x();\n        other.find_e();\n    }\n}\n";
+        let syms = RustAdapter::new().extract_symbols("src/lib.rs", src);
+        let go = syms.iter().find(|s| s.name == "go").unwrap();
+        let qual = |n: &str| go.refs.iter().find(|r| r.name == n).unwrap().qual.clone();
+        assert_eq!(qual("find_a"), RefQual::On("Grid".into()));
+        assert_eq!(qual("find_b"), RefQual::On("World".into()));
+        assert_eq!(qual("find_c"), RefQual::On("Buffer".into()));
+        assert_eq!(qual("find_d"), RefQual::Method("chunk_map".into()));
+        assert_eq!(qual("find_f"), RefQual::On("Noise".into()));
+        // Shadowed with an unknown type: don't pretend to know
+        assert_eq!(qual("find_e"), RefQual::Method("other".into()));
     }
 
     #[test]

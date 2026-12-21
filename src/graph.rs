@@ -17,8 +17,15 @@ pub struct GraphInput {
 
 /// Links changed items to the other changed items they use, and fills in
 /// `callers` / `callees` / `covering_tests` on each item.
-pub fn build_dependency_graph(items: &mut [ReviewItem], inputs: &[GraphInput]) -> Vec<GraphEdge> {
-    let resolver = Resolver::new(items, inputs);
+///
+/// `defined_elsewhere` holds function names that unchanged code also defines: a call to one on an
+/// unknown receiver could be anything.
+pub fn build_dependency_graph(
+    items: &mut [ReviewItem],
+    inputs: &[GraphInput],
+    defined_elsewhere: &HashSet<String>,
+) -> Vec<GraphEdge> {
+    let resolver = Resolver::new(items, inputs, defined_elsewhere);
     let mut edges = EdgeSet::default();
 
     for (from, input) in inputs.iter().enumerate() {
@@ -122,10 +129,15 @@ struct Resolver<'a> {
     items: &'a [ReviewItem],
     inputs: &'a [GraphInput],
     by_name: HashMap<&'a str, Vec<ItemId>>,
+    defined_elsewhere: &'a HashSet<String>,
 }
 
 impl<'a> Resolver<'a> {
-    fn new(items: &'a [ReviewItem], inputs: &'a [GraphInput]) -> Self {
+    fn new(
+        items: &'a [ReviewItem],
+        inputs: &'a [GraphInput],
+        defined_elsewhere: &'a HashSet<String>,
+    ) -> Self {
         let mut by_name: HashMap<&str, Vec<ItemId>> = HashMap::new();
         for item in items {
             if !matches!(
@@ -143,6 +155,7 @@ impl<'a> Resolver<'a> {
             items,
             inputs,
             by_name,
+            defined_elsewhere,
         }
     }
 
@@ -235,6 +248,25 @@ impl<'a> Resolver<'a> {
                 }
                 self.method_on_unknown_receiver(from, candidates)
             }
+            RefQual::On(ty) => {
+                let methods: Vec<ItemId> = candidates.into_iter().filter(is_method).collect();
+                let exact: Vec<ItemId> = methods
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        self.inputs[id].owner.as_deref() == Some(ty)
+                            || self.trait_of(id) == Some(ty)
+                    })
+                    .collect();
+                if !exact.is_empty() {
+                    return self.closest(from, exact);
+                }
+                // A trait method or a Deref target, unless the name is common
+                if is_noisy_ident(&site.name) {
+                    return None;
+                }
+                self.method_on_unknown_receiver(from, methods)
+            }
             RefQual::Method(receiver) => {
                 let methods: Vec<ItemId> = candidates.into_iter().filter(is_method).collect();
                 let named: Vec<ItemId> = methods
@@ -256,22 +288,28 @@ impl<'a> Resolver<'a> {
         }
     }
 
-    /// `x.foo()` with unknown `x`: only trust an answer that is unique, preferring a trait's
-    /// declaration over its many implementations.
+    /// `x.foo()` with unknown `x`: only trust a name with a single definition anywhere,
+    /// preferring a trait's declaration over its many implementations.
     fn method_on_unknown_receiver(&self, from: ItemId, pool: Vec<ItemId>) -> Option<ItemId> {
-        let decls: Vec<ItemId> = pool
-            .iter()
-            .copied()
-            .filter(|&id| self.trait_of(id).is_none())
-            .collect();
-        if decls.len() == 1 {
-            return Some(decls[0]);
-        }
-        if decls.is_empty() {
-            // Only implementations changed; which one runs depends on the receiver's type
+        let name = &self.items[*pool.first()?].name;
+        if self.defined_elsewhere.contains(name) {
             return None;
         }
-        self.closest(from, decls)
+        // The previous version of the code had definitions this change deleted
+        let mut decls = pool.into_iter().filter(|&id| self.trait_of(id).is_none());
+        let only = decls.next()?;
+        let same_name = &self.by_name[name.as_str()];
+        let shared = same_name.iter().any(|&id| {
+            id != only && id != from && self.trait_of(id).is_none() && self.is_fn(id)
+        });
+        (decls.next().is_none() && !shared).then_some(only)
+    }
+
+    fn is_fn(&self, id: ItemId) -> bool {
+        matches!(
+            self.items[id].kind,
+            SymbolKind::Method | SymbolKind::Function
+        )
     }
 
     /// Narrows candidates by proximity; gives up rather than guessing between equals.
@@ -366,7 +404,7 @@ pub fn call_delta(old: &[RefSite], new: &[RefSite]) -> (Vec<String>, Vec<String>
             .map(|r| {
                 let label = match &r.qual {
                     RefQual::Path(q) => format!("{q}::{}", r.name),
-                    RefQual::Method(_) => format!(".{}", r.name),
+                    RefQual::Method(_) | RefQual::On(_) => format!(".{}", r.name),
                     RefQual::SelfType => format!("self.{}", r.name),
                     RefQual::Bare => r.name.clone(),
                 };

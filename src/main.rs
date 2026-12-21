@@ -19,6 +19,7 @@ use clap::{Parser, ValueEnum};
 use crate::ai::AiBackendKind;
 use crate::analyze::{AnalyzeOptions, analyze_diff};
 use crate::git::{GitLoadOptions, load_git_diff};
+use crate::model::ReviewMap;
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 enum CliAiBackend {
@@ -46,7 +47,8 @@ impl From<CliAiBackend> for AiBackendKind {
     about = "Code-first semantic diff mapper and TUI for reviewing Rust & AI-assisted PRs"
 )]
 struct Cli {
-    /// What to review: a PR (123, #123, pr/123, URL), commit, range (master...HEAD), working, or staged
+    /// What to review: a PR (123, #123, pr/123, URL), branch, commit, range (master...HEAD),
+    /// working, or staged. A branch is compared with the branch it's stacked on, if any.
     target: Option<String>,
 
     /// Path to the git repository (defaults to current directory)
@@ -81,20 +83,19 @@ struct Cli {
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    let (target, raw_files) = load_git_diff(&GitLoadOptions {
-        repo_path: cli.repo.clone(),
-        target: cli.target.clone(),
-        staged: cli.staged,
-    })?;
-
-    let map = analyze_diff(
-        target,
-        &raw_files,
-        &AnalyzeOptions {
+    let load = |target: Option<String>, staged: bool| -> Result<ReviewMap> {
+        let (target, raw_files) = load_git_diff(&GitLoadOptions {
+            repo_path: cli.repo.clone(),
+            target,
+            staged,
+        })?;
+        let options = AnalyzeOptions {
             scan_blast_radius: !cli.no_blast_radius,
             max_blast_refs_per_item: 15,
-        },
-    );
+        };
+        Ok(analyze_diff(target, &raw_files, &options))
+    };
+    let map = load(cli.target.clone(), cli.staged)?;
 
     if cli.json {
         return print(&serde_json::to_string_pretty(&map)?);
@@ -104,7 +105,7 @@ fn main() -> Result<()> {
         return print(&outline::render(&map, cli.code));
     }
 
-    tui::run_tui(map, cli.ai.into())
+    tui::run_tui(map, cli.ai.into(), &|spec| load(Some(spec.to_string()), false))
 }
 
 /// Prints without panicking when the reader (`head`, `less`) closes the pipe early.

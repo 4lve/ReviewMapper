@@ -25,16 +25,20 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::widgets::ListState;
 
 use crate::ai::{
+    Question,
     AiBackendKind, AsyncBridge, WorkerEvent, build_interactive_handoff_prompt, create_backend,
 };
 use crate::define::DefinitionBody;
-use crate::model::ReviewMap;
+use crate::git::{head_is_checked_out, reviewed_checkout};
+use crate::model::{DiffTarget, ReviewMap};
 use crate::state_store::save_cached_concepts;
 use crate::tui::state::{
     AppState, CodeViewTarget, FocusPane, GroupMode, LinkChoice, MapRow, ModalState, QaEntry,
 };
 
 enum ExternalAction {
+    /// Review another target instead
+    Load(String),
     OpenEditor {
         path: PathBuf,
         line: usize,
@@ -50,9 +54,14 @@ enum ExternalAction {
     },
 }
 
-pub fn run_tui(map: ReviewMap, ai_kind: AiBackendKind) -> Result<()> {
+/// `load` analyzes another target of the same repository.
+pub fn run_tui(
+    map: ReviewMap,
+    ai_kind: AiBackendKind,
+    load: &dyn Fn(&str) -> Result<ReviewMap>,
+) -> Result<()> {
     let backend = create_backend(ai_kind);
-    let bridge = AsyncBridge::new(backend);
+    let mut bridge = AsyncBridge::new(backend.clone());
     let mut app = AppState::new(map, bridge.backend_name());
 
     install_panic_hook();
@@ -63,7 +72,23 @@ pub fn run_tui(map: ReviewMap, ai_kind: AiBackendKind) -> Result<()> {
     let term_backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(term_backend)?;
 
-    let res = run_event_loop(&mut terminal, &mut app, &bridge);
+    let res = loop {
+        match run_event_loop(&mut terminal, &mut app, &bridge) {
+            Ok(Some(spec)) => match load(&spec) {
+                Ok(map) => {
+                    // A fresh channel, so late answers about the old diff go nowhere
+                    bridge = AsyncBridge::new(backend.clone());
+                    app = AppState::new(map, bridge.backend_name());
+                }
+                Err(e) => {
+                    app.status_toast = Some(format!("Could not load {spec}: {e:#}"));
+                    app.dirty = true;
+                }
+            },
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
 
     restore_terminal(&mut terminal);
     res
@@ -89,7 +114,7 @@ fn run_event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut AppState,
     bridge: &AsyncBridge,
-) -> Result<()> {
+) -> Result<Option<String>> {
     while !app.should_quit {
         if drain_worker_events(app, bridge) {
             app.dirty = true;
@@ -104,6 +129,11 @@ fn run_event_loop(
                 Event::Key(key) if key.kind == KeyEventKind::Press => {
                     if let Some(action) = handle_key(app, bridge, key) {
                         match action {
+                            ExternalAction::Load(spec) => {
+                                app.status_toast = Some(format!("Loading {spec}…"));
+                                terminal.draw(|f| ui::render(f, app))?;
+                                return Ok(Some(spec));
+                            }
                             ExternalAction::OpenEditor { path, line } => {
                                 open_in_editor(terminal, &path, line);
                             }
@@ -138,7 +168,7 @@ fn run_event_loop(
             }
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn open_in_editor(
@@ -283,8 +313,8 @@ fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) -> bool {
         changed = true;
         match ev {
             WorkerEvent::ClusterDone(Ok(enrichment)) => {
-                let chap_count = enrichment.chapters.len();
-                let risk_count = enrichment.risk_flags.len();
+                let chap_count = enrichment.concepts.len();
+                let risk_count: usize = enrichment.risk_flags.values().map(Vec::len).sum();
                 save_cached_concepts(&app.map, &enrichment);
                 app.ai = Some(enrichment);
                 app.ai_clustering = false;
@@ -323,7 +353,7 @@ fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) -> bool {
                         }
                         Err(err) => entry.answer = format!("Error: {err}"),
                     }
-                    app.qa_follow_tail = true;
+                    app.qa_show_latest = true;
                 }
             }
             WorkerEvent::HerdrTerminals(res) => {
@@ -424,6 +454,7 @@ fn handle_key(
             }
             KeyCode::Enter => {
                 app.search_active = false;
+                app.select_best_match();
             }
             KeyCode::Backspace => {
                 app.search_query.pop();
@@ -482,6 +513,19 @@ fn handle_key(
                             .item(item_id)
                             .map(|i| i.name.clone())
                             .unwrap_or_else(|| "symbol".into());
+                        let answered = app.qa_history.iter().filter(|e| !e.pending);
+                        let mut earlier: Vec<(String, String)> = answered
+                            .rev()
+                            .take(3)
+                            .map(|e| (e.question.clone(), e.answer.clone()))
+                            .collect();
+                        earlier.reverse();
+                        let question = Question {
+                            item_id,
+                            text: q.clone(),
+                            line: app.cursor_file_line(),
+                            earlier,
+                        };
                         let qa_index = app.qa_history.len();
                         app.qa_history.push(QaEntry {
                             item_id,
@@ -490,9 +534,9 @@ fn handle_key(
                             answer: String::new(),
                             pending: true,
                         });
-                        app.qa_follow_tail = true;
+                        app.qa_show_latest = true;
                         app.ai_input.clear();
-                        bridge.trigger_qa(Arc::clone(&app.map), item_id, q, qa_index);
+                        bridge.trigger_qa(Arc::clone(&app.map), question, qa_index);
                     }
                 }
             }
@@ -681,7 +725,7 @@ fn handle_key(
                 Some(CodeViewTarget::Story) => {
                     app.current_item_id().and_then(|id| app.map.item(id)).map(|it| {
                         ExternalAction::OpenEditor {
-                            path: app.map.target.repo_root.join(&it.file_path),
+                            path: editor_root(&app.map.target).join(&it.file_path),
                             line: app.cursor_file_line().unwrap_or(it.start_line()),
                         }
                     })
@@ -689,13 +733,13 @@ fn handle_key(
                 Some(CodeViewTarget::ConceptOverview(ci)) => app
                     .ai
                     .as_ref()
-                    .and_then(|ai| ai.chapters.get(*ci))
+                    .and_then(|ai| ai.concepts.get(*ci))
                     .and_then(|ch| ch.item_ids.first().copied())
                     .and_then(|id| app.map.item(id))
                     .map(|it| {
                         let line = it.new_line_range.or(it.old_line_range).map(|(s, _)| s).unwrap_or(1);
                         ExternalAction::OpenEditor {
-                            path: app.map.target.repo_root.join(&it.file_path),
+                            path: editor_root(&app.map.target).join(&it.file_path),
                             line,
                         }
                     }),
@@ -704,7 +748,7 @@ fn handle_key(
                     focus_line,
                     ..
                 }) => Some(ExternalAction::OpenEditor {
-                    path: app.map.target.repo_root.join(file_path),
+                    path: editor_root(&app.map.target).join(file_path),
                     line: *focus_line,
                 }),
                 None => None,
@@ -798,6 +842,10 @@ fn handle_key(
             }
             FocusPane::Code => app.activate_cursor(),
         },
+        KeyCode::Char('b') => match &app.map.target.other_base {
+            Some(other) => return Some(ExternalAction::Load(other.spec.clone())),
+            None => app.status_toast = Some("This change isn't stacked on another branch".into()),
+        },
         KeyCode::Char('J') => app.jump_step(true),
         KeyCode::Char('K') => app.jump_step(false),
         KeyCode::Char('i') if !app.ai_drawer_open => {
@@ -864,7 +912,7 @@ fn handle_peek_key(app: &mut AppState, key: KeyEvent) -> Option<ExternalAction> 
                 DefinitionBody::Unchanged(lines) => lines.first().map_or(1, |(n, _)| *n),
             };
             return Some(ExternalAction::OpenEditor {
-                path: app.map.target.repo_root.join(&def.file_path),
+                path: editor_root(&app.map.target).join(&def.file_path),
                 line,
             });
         }
@@ -1014,6 +1062,14 @@ fn toggle_or_start_concepts(app: &mut AppState, bridge: &AsyncBridge) {
     app.rebuild_rows();
 }
 
+/// Line numbers only fit the reviewed version, so another branch opens from an exported copy.
+fn editor_root(target: &DiffTarget) -> PathBuf {
+    if head_is_checked_out(target) {
+        return target.repo_root.clone();
+    }
+    reviewed_checkout(target).unwrap_or_else(|_| target.repo_root.clone())
+}
+
 fn prepare_interactive_ai_action(
     app: &mut AppState,
     draft_question: Option<&str>,
@@ -1023,6 +1079,13 @@ fn prepare_interactive_ai_action(
         return None;
     }
 
+    let checkout = match reviewed_checkout(&app.map.target) {
+        Ok(dir) => dir,
+        Err(e) => {
+            app.status_toast = Some(format!("{e:#}"));
+            return None;
+        }
+    };
     let item_id = app.current_item_id();
     let symbol_label = item_id
         .and_then(|id| app.map.item(id))
@@ -1048,7 +1111,7 @@ fn prepare_interactive_ai_action(
 
     Some(ExternalAction::LaunchInteractiveAi {
         backend: app.ai_backend_name.clone(),
-        repo_root: app.map.target.repo_root.clone(),
+        repo_root: checkout,
         prompt,
         resume_session_id,
         continue_last,

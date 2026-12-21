@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use similar::{ChangeTag, TextDiff};
 
 use crate::flow::build_stories;
-use crate::git::git_grep_rust_symbols;
+use crate::git::{git_grep_functions, git_grep_rust_symbols};
 use crate::graph::{
     GraphInput, build_dependency_graph, call_delta, is_type_kind, trait_in_container,
 };
@@ -83,7 +83,12 @@ pub fn analyze_diff(
     detect_ripple_groups(&mut items);
 
     // Build clean AST-based dependency graph + test coverage links
-    let edges = build_dependency_graph(&mut items, &graph_inputs);
+    let shared = if opts.scan_blast_radius {
+        defined_in_unchanged_code(&target, &items)
+    } else {
+        HashSet::new()
+    };
+    let edges = build_dependency_graph(&mut items, &graph_inputs, &shared);
 
     let owners: Vec<Option<String>> = graph_inputs.into_iter().map(|g| g.owner).collect();
 
@@ -1260,6 +1265,30 @@ fn build_inline_diff_line(
 /// `git grep` only matches words, so hits are filtered by how they're written: a function must be
 /// called, and a method whose name exists on several types must name its type (or be `self.` next
 /// to its own impl). Missing a use is better than sending the reader to an unrelated one.
+/// Changed function names that unchanged code defines too.
+fn defined_in_unchanged_code(target: &DiffTarget, items: &[ReviewItem]) -> HashSet<String> {
+    let mut changed: HashMap<(&str, &str), Vec<(usize, usize)>> = HashMap::new();
+    let mut names: Vec<String> = Vec::new();
+    for item in items {
+        if matches!(item.kind, SymbolKind::Method | SymbolKind::Function) {
+            names.push(item.name.clone());
+            let ranges = changed.entry((&item.file_path, &item.name)).or_default();
+            ranges.extend(item.new_line_range);
+        }
+    }
+    names.sort_unstable();
+    names.dedup();
+    git_grep_functions(target, &names)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(path, line, name)| {
+            let ranges = changed.get(&(path.as_str(), name.as_str()));
+            !ranges.is_some_and(|rs| rs.iter().any(|&(s, e)| (s..=e).contains(line)))
+        })
+        .map(|(_, _, name)| name)
+        .collect()
+}
+
 fn scan_unchanged_blast_radius(
     target: &DiffTarget,
     items: &mut [ReviewItem],
@@ -1768,6 +1797,7 @@ fn encode_chunk(data: &ChunkData) -> bool {
             head_ref: None,
             title: "test".into(),
             description: None,
+            other_base: None,
         };
 
         let map = analyze_diff(
@@ -1848,6 +1878,7 @@ fn encode_chunk(data: &ChunkData) -> bool {
             head_ref: None,
             title: "move-test".into(),
             description: None,
+            other_base: None,
         };
 
         let map = analyze_diff(

@@ -1,11 +1,11 @@
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
-use crate::model::{AiChapter, AiEnrichment, ItemId, ReviewMap, RiskFlag};
+use crate::model::{AiEnrichment, ItemId, ReviewMap};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PersistedReviewState {
@@ -20,20 +20,8 @@ struct PersistedConceptCache {
 #[derive(Debug, Serialize, Deserialize)]
 struct CachedConceptEntry {
     fingerprint: String,
-    backend: String,
-    chapters: Vec<CachedChapter>,
-    risk_flags: Vec<(String, RiskFlag)>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-struct CachedChapter {
-    title: String,
-    intent: String,
-    #[serde(default)]
-    depends_on: Vec<usize>,
-    item_keys: Vec<String>,
-    #[serde(default)]
-    attached_count: usize,
+    /// Item and story ids are only meaningful for the diff the fingerprint names.
+    enrichment: AiEnrichment,
 }
 
 /// Resolves `<git-common-dir>/review-mapper` (works in normal repos and worktrees).
@@ -68,18 +56,22 @@ fn concepts_file_path(repo_root: &Path) -> Option<PathBuf> {
     Some(state_dir_path(repo_root)?.join("concepts.json"))
 }
 
-/// Computes a deterministic 64-bit FNV-1a fingerprint over all item `review_key`s in this diff.
-/// Any edit or new commit automatically produces a new fingerprint so stale concepts are never served.
+/// FNV-1a over the stories and the contents of their items. A new commit, or a version of this tool
+/// that tells the stories differently, gives a new fingerprint, so stale concepts are never served.
 pub fn diff_fingerprint(map: &ReviewMap) -> String {
     let mut hash: u64 = 0xcbf29ce484222325;
-    for &id in &map.reading_order {
-        if let Some(it) = map.item(id) {
-            for &b in it.review_key.as_bytes() {
-                hash ^= u64::from(b);
-                hash = hash.wrapping_mul(0x100000001b3);
-            }
-            hash ^= 0xff;
+    let mut add = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
             hash = hash.wrapping_mul(0x100000001b3);
+        }
+    };
+    for story in &map.stories {
+        add(&[0xfe]);
+        for step in &story.steps {
+            add(&step.item.to_le_bytes());
+            add(map.items[step.item].review_key.as_bytes());
+            add(&[0xff]);
         }
     }
     format!("{hash:016x}")
@@ -151,46 +143,7 @@ pub fn load_cached_concepts(map: &ReviewMap) -> Option<AiEnrichment> {
     let cache: PersistedConceptCache = serde_json::from_str(&raw).ok()?;
     let fp = diff_fingerprint(map);
     let entry = cache.entries.into_iter().find(|e| e.fingerprint == fp)?;
-
-    let key_to_id: HashMap<&str, ItemId> = map
-        .items
-        .iter()
-        .map(|it| (it.review_key.as_str(), it.id))
-        .collect();
-
-    let mut chapters = Vec::new();
-    for ch in entry.chapters {
-        let ids: Vec<ItemId> = ch
-            .item_keys
-            .iter()
-            .filter_map(|k| key_to_id.get(k.as_str()).copied())
-            .collect();
-        if !ids.is_empty() {
-            chapters.push(AiChapter {
-                title: ch.title,
-                intent: ch.intent,
-                depends_on: ch.depends_on,
-                item_ids: ids,
-                attached_count: ch.attached_count,
-            });
-        }
-    }
-    if chapters.is_empty() {
-        return None;
-    }
-
-    let mut risk_flags = HashMap::new();
-    for (k, rf) in entry.risk_flags {
-        if let Some(&id) = key_to_id.get(k.as_str()) {
-            risk_flags.insert(id, rf);
-        }
-    }
-
-    Some(AiEnrichment {
-        backend: entry.backend,
-        chapters,
-        risk_flags,
-    })
+    Some(entry.enrichment)
 }
 
 /// Persists AI concept clusters keyed by diff fingerprint to `<git-dir>/review-mapper/concepts.json`.
@@ -206,33 +159,9 @@ pub fn save_cached_concepts(map: &ReviewMap, enrichment: &AiEnrichment) {
     let fp = diff_fingerprint(map);
     cache.entries.retain(|e| e.fingerprint != fp);
 
-    let chapters: Vec<CachedChapter> = enrichment
-        .chapters
-        .iter()
-        .map(|ch| CachedChapter {
-            title: ch.title.clone(),
-            intent: ch.intent.clone(),
-            depends_on: ch.depends_on.clone(),
-            item_keys: ch
-                .item_ids
-                .iter()
-                .filter_map(|&id| map.item(id).map(|it| it.review_key.clone()))
-                .collect(),
-            attached_count: ch.attached_count,
-        })
-        .collect();
-
-    let risk_flags: Vec<(String, RiskFlag)> = enrichment
-        .risk_flags
-        .iter()
-        .filter_map(|(&id, rf)| map.item(id).map(|it| (it.review_key.clone(), rf.clone())))
-        .collect();
-
     cache.entries.push(CachedConceptEntry {
         fingerprint: fp,
-        backend: enrichment.backend.clone(),
-        chapters,
-        risk_flags,
+        enrichment: enrichment.clone(),
     });
 
     // Keep the 20 most recent diffs cached

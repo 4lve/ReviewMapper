@@ -11,6 +11,7 @@ cargo install --path .
 
 review-mapper                    # working tree changes
 review-mapper 1033               # a GitHub PR (also #1033 or its URL; needs `gh`)
+review-mapper my-branch          # a branch, against the branch it's stacked on (or the default)
 review-mapper master...my-branch # any git range or commit
 review-mapper -C ../repo 1033    # another repository
 review-mapper 1033 --dump --code # print the stories instead of opening the TUI
@@ -28,9 +29,20 @@ review-mapper 1033 --dump --code # print the stories instead of opening the TUI
 | `e`, `w`, `z` | full context, wrap, zoom |
 | `R` | mark reviewed and go on |
 | `i` | the author's description |
+| `b` | on a stacked branch: include or leave out the branch below it |
 | `F1` | everything else |
 
 Underlined names are changed by the same diff; `↓`, `↑` and `→ story 3` say where to read them.
 Reviewed marks are stored under `.git/review-mapper` and reopen when that code changes again.
 
-AI (`claude` or `agy`) is optional and only runs when you ask for it. `--ai none` turns it off.
+## AI
+
+Optional, through the `claude` or `agy` CLI, and only when you ask. `--ai none` turns it off.
+
+- `C` groups the stories into concepts (tab `3`), still in call order, and marks possible defects
+  under the line they're about. Results are cached per diff.
+- `?` asks about the line under the cursor; `A` continues in the CLI itself.
+
+When the reviewed commit isn't checked out, both read an exported copy of it in
+`~/.cache/review-mapper` (the last three are kept), never whatever branch you happen to be on.
+`o` opens that copy too.

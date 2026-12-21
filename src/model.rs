@@ -19,6 +19,19 @@ pub struct DiffTarget {
     pub title: String,
     /// The author's own words: PR body or commit message body.
     pub description: Option<String>,
+    /// Another useful base for the same head, such as the branch this one is stacked on.
+    #[serde(default)]
+    pub other_base: Option<OtherBase>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OtherBase {
+    /// Branch name to show.
+    pub branch: String,
+    /// Target that reviews the same head against it.
+    pub spec: String,
+    /// The current diff repeats this branch's changes, rather than leaving them out.
+    pub included: bool,
 }
 
 /// Raw file-level change loaded from git.
@@ -138,6 +151,8 @@ pub enum RefQual {
     SelfType,
     /// `receiver.foo()`: the receiver's last identifier, a hint at its type (may be empty)
     Method(String),
+    /// `receiver.foo()` where the receiver's type is written in the code
+    On(String),
     /// `Foo::bar`, `module::bar` (last path segment before the name)
     Path(String),
 }
@@ -463,30 +478,33 @@ pub struct GraphEdge {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AiEnrichment {
     pub backend: String,
-    pub chapters: Vec<AiChapter>,
-    pub risk_flags: HashMap<ItemId, RiskFlag>,
+    pub concepts: Vec<AiConcept>,
+    pub risk_flags: HashMap<ItemId, Vec<RiskFlag>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AiChapter {
+pub struct AiConcept {
     pub title: String,
     pub intent: String,
-    #[serde(default)]
+    /// Earlier concepts this one builds on.
     pub depends_on: Vec<usize>,
+    /// Indices into `ReviewMap::stories`, in reading order.
+    pub stories: Vec<usize>,
+    /// Every item in those stories.
     pub item_ids: Vec<ItemId>,
-    /// Number of items at the end of `item_ids` that were deterministically attached
-    /// (covering tests, same-container helpers, file ripples) rather than listed directly by AI.
-    #[serde(default)]
-    pub attached_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RiskFlag {
+    /// Line in the item's file the flag is about, when it points at a shown line.
+    #[serde(default)]
+    pub line: Option<usize>,
     pub severity: RiskSeverity,
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Most severe first, so the minimum is the worst.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum RiskSeverity {
     High,
@@ -516,7 +534,7 @@ pub struct ReviewMap {
     pub target: DiffTarget,
     pub items: Vec<ReviewItem>,
     pub edges: Vec<GraphEdge>,
-    /// Deterministic connected-component chapters (work with zero AI!).
+    /// Entry points with the changed code they run, in call order.
     pub stories: Vec<FlowStory>,
     /// Item IDs sorted in guided reading order.
     pub reading_order: Vec<ItemId>,

@@ -9,7 +9,7 @@ use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph};
 use crate::define::{Definition, DefinitionBody};
 use crate::graph::is_type_kind;
 use crate::model::{
-    ChangeKind, DiffLine, DiffLineKind, HazardKind, ItemId, ReviewItem, SymbolKind,
+    ChangeKind, DiffLine, DiffLineKind, HazardKind, ItemId, ReviewItem, RiskSeverity, SymbolKind,
 };
 use crate::tui::doc::{DocLine, DocRow, NoteKind, diff_of};
 use crate::tui::highlight::{highlight_diff_line, highlight_plain_code_line};
@@ -32,6 +32,14 @@ pub fn change_color(kind: ChangeKind) -> Color {
         ChangeKind::Modified => COLOR_ACCENT,
         ChangeKind::Moved => COLOR_PURPLE,
         ChangeKind::FormattingOnly | ChangeKind::CommentsOnly => COLOR_MUTED,
+    }
+}
+
+pub fn severity_color(severity: RiskSeverity) -> Color {
+    match severity {
+        RiskSeverity::High => COLOR_RED,
+        RiskSeverity::Medium => COLOR_ORANGE,
+        RiskSeverity::Low => COLOR_MUTED,
     }
 }
 
@@ -162,6 +170,7 @@ fn render_row(state: &AppState, index: usize, row: &DocRow) -> Line<'static> {
                 NoteKind::Added => COLOR_GREEN,
                 NoteKind::Removed => COLOR_RED,
                 NoteKind::Warning => COLOR_YELLOW,
+                NoteKind::Risk(severity) => severity_color(*severity),
             };
             spans.push(Span::styled(
                 format!("     {text}"),

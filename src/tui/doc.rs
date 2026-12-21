@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use crate::graph::{is_type_kind, trait_in_container};
 use crate::model::{
     ChangeKind, DiffLine, DiffLineKind, EdgeKind, FlowStep, ImpactCategory, ItemId, ReviewItem,
-    ReviewMap,
+    ReviewMap, RiskFlag, RiskSeverity,
 };
 
 /// Deleted bodies longer than this start folded.
@@ -17,6 +17,7 @@ pub enum NoteKind {
     Added,
     Removed,
     Warning,
+    Risk(RiskSeverity),
 }
 
 #[derive(Debug, Clone)]
@@ -56,8 +57,8 @@ pub struct DocOptions<'a> {
     pub reviewed: &'a HashSet<ItemId>,
     /// Folds the reader opened or closed by hand.
     pub folds: &'a HashMap<ItemId, bool>,
-    /// AI risk notes, when available.
-    pub risk: &'a dyn Fn(ItemId) -> Option<String>,
+    /// Likely defects the AI pointed at.
+    pub flags: &'a HashMap<ItemId, Vec<RiskFlag>>,
 }
 
 pub fn diff_of(item: &ReviewItem, full: bool) -> &[DiffLine] {
@@ -104,6 +105,15 @@ impl Doc {
         self.rows.push(DocRow { step, depth, line });
     }
 
+    fn push_flag(&mut self, step: Option<ItemId>, depth: usize, flag: &RiskFlag) {
+        let rows = wrap_words(&flag.reason, 84);
+        for (i, row) in rows.into_iter().enumerate() {
+            let lead = if i == 0 { "▲ AI: " } else { "      " };
+            let note = DocLine::Note(NoteKind::Risk(flag.severity), format!("{lead}{row}"));
+            self.push(step, depth, note);
+        }
+    }
+
     fn push_step(
         &mut self,
         map: &ReviewMap,
@@ -136,16 +146,25 @@ impl Doc {
         };
 
         if !opts.reviewed.contains(&item.id) {
-            for (kind, text) in notes(map, step, opts) {
+            for (kind, text) in notes(map, step) {
                 self.push(id, step.depth, DocLine::Note(kind, text));
             }
+        }
+        // A flag sits under the line it's about; without a visible line, at the top
+        let flags = opts.flags.get(&item.id).map_or(&[][..], Vec::as_slice);
+        for flag in flags.iter().filter(|f| folded.is_some() || f.line.is_none()) {
+            self.push_flag(id, step.depth, flag);
         }
         if let Some(why) = folded {
             self.push(id, step.depth, DocLine::Folded(why));
         } else {
             for &part in step.attached.iter().chain([&item.id]) {
-                for index in 0..diff_of(&map.items[part], opts.full).len() {
+                for (index, line) in diff_of(&map.items[part], opts.full).iter().enumerate() {
                     self.push(id, step.depth, DocLine::Code { item: part, index });
+                    let here = |f: &&RiskFlag| f.line.is_some() && f.line == line.new_line;
+                    for flag in flags.iter().filter(here).filter(|_| part == item.id) {
+                        self.push_flag(id, step.depth, flag);
+                    }
                 }
             }
             if lines == 0 {
@@ -157,15 +176,29 @@ impl Doc {
     }
 }
 
+/// Breaks at spaces so notes stay readable without wrapping the code pane.
+fn wrap_words(text: &str, width: usize) -> Vec<String> {
+    let mut rows = vec![String::new()];
+    for word in text.split_whitespace() {
+        let row = rows.last_mut().expect("starts with one row");
+        if !row.is_empty() && row.chars().count() + 1 + word.chars().count() > width {
+            rows.push(word.to_string());
+        } else {
+            if !row.is_empty() {
+                row.push(' ');
+            }
+            row.push_str(word);
+        }
+    }
+    rows
+}
+
 /// What the code itself doesn't show: how it's reached and what it stopped or started doing.
-fn notes(map: &ReviewMap, step: &FlowStep, opts: &DocOptions) -> Vec<(NoteKind, String)> {
+fn notes(map: &ReviewMap, step: &FlowStep) -> Vec<(NoteKind, String)> {
     let item = &map.items[step.item];
     let mut out = Vec::new();
     let mut note = |kind, text: String| out.push((kind, text));
 
-    if let Some(risk) = (opts.risk)(item.id) {
-        note(NoteKind::Warning, risk);
-    }
     let implements = item.container.as_deref().and_then(trait_in_container);
     if let Some(tr) = implements {
         note(NoteKind::Info, format!("implements {tr}"));
@@ -351,6 +384,7 @@ pub fn entry(job: &Job) -> u32 {
             head_ref: None,
             title: "test".into(),
             description: None,
+            other_base: None,
         };
         let options = AnalyzeOptions {
             scan_blast_radius: false,
@@ -399,6 +433,12 @@ pub fn entry(job: &Job) -> u32 {
             parent: None,
             attached: vec![],
         };
+        let flag = RiskFlag {
+            line: Some(18),
+            severity: RiskSeverity::High,
+            reason: "breaks".into(),
+        };
+        let flags = HashMap::from([(entry, vec![flag])]);
         let code_rows = |reviewed: &HashSet<ItemId>, folds: &HashMap<ItemId, bool>| {
             let options = DocOptions {
                 title: "t",
@@ -406,9 +446,15 @@ pub fn entry(job: &Job) -> u32 {
                 full: false,
                 reviewed,
                 folds,
-                risk: &|_| None,
+                flags: &flags,
             };
             let doc = Doc::build(&map, std::slice::from_ref(&step), &options);
+            // Under line 18 when it's visible, and never lost to a fold
+            let risk = |r: &DocRow| matches!(r.line, DocLine::Note(NoteKind::Risk(_), _));
+            let at = doc.rows.iter().position(risk).unwrap();
+            if let DocLine::Code { index, .. } = doc.rows[at - 1].line {
+                assert_eq!(map.items[entry].diff_lines[index].new_line, Some(18));
+            }
             let code = |r: &&DocRow| matches!(r.line, DocLine::Code { .. });
             doc.rows.iter().filter(code).count()
         };

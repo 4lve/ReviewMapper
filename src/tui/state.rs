@@ -211,7 +211,8 @@ pub struct AppState {
     pub ai_input: String,
     pub qa_history: Vec<QaEntry>,
     pub qa_scroll: usize,
-    pub qa_follow_tail: bool,
+    /// Keep the newest question at the top of the drawer until the reader scrolls.
+    pub qa_show_latest: bool,
     /// Captured `agy` conversation_id / `claude` session_id for seamless interactive resume (`A`).
     pub ai_session_id: Option<String>,
     /// Tracks whether we've already launched an interactive `agy` session in this review.
@@ -260,11 +261,11 @@ impl AppState {
         let startup_msg = match (restored_count, &cached_ai) {
             (r, Some(ai)) if r > 0 => Some(format!(
                 "Restored {r} reviewed items & {} cached concepts ([3] Concepts)",
-                ai.chapters.len()
+                ai.concepts.len()
             )),
             (_, Some(ai)) => Some(format!(
                 "Loaded {} cached AI concepts for this diff — press [3] for Concepts",
-                ai.chapters.len()
+                ai.concepts.len()
             )),
             (r, None) if r > 0 => Some(format!("Restored {r} reviewed items from cache")),
             _ if map.target.description.is_some() => {
@@ -318,7 +319,7 @@ impl AppState {
             ai_input: String::new(),
             qa_history: Vec::new(),
             qa_scroll: 0,
-            qa_follow_tail: true,
+            qa_show_latest: true,
             ai_session_id: None,
             ai_interactive_started: false,
             modal: ModalState::None,
@@ -344,7 +345,7 @@ impl AppState {
             Some(CodeViewTarget::ConceptOverview(ci)) => self
                 .ai
                 .as_ref()
-                .and_then(|ai| ai.chapters.get(*ci))
+                .and_then(|ai| ai.concepts.get(*ci))
                 .and_then(|ch| ch.item_ids.first().copied()),
             None => self.selected_map_item_id(),
         }
@@ -406,7 +407,7 @@ impl AppState {
         let concept_set: Option<HashSet<ItemId>> = self.concept_focus.and_then(|ci| {
             self.ai
                 .as_ref()
-                .and_then(|ai| ai.chapters.get(ci))
+                .and_then(|ai| ai.concepts.get(ci))
                 .map(|ch| ch.item_ids.iter().copied().collect())
         });
 
@@ -481,88 +482,37 @@ impl AppState {
                         continue;
                     }
                     let key = format!("cat:{}", cat.title());
-                    rows.extend(self.plain_group(key, cat.title().to_string(), None, ids, None));
+                    rows.extend(self.plain_group(key, cat.title().to_string(), None, ids));
                 }
             }
             GroupMode::Flow => {
                 let visible: HashSet<ItemId> = visible_ids.iter().copied().collect();
-                for (idx, story) in self.map.stories.iter().enumerate() {
-                    let steps: Vec<FlowStep> = story
-                        .steps
-                        .iter()
-                        .filter(|s| {
-                            visible.contains(&s.item)
-                                || s.attached.iter().any(|a| visible.contains(a))
-                        })
-                        .cloned()
-                        .collect();
-                    if !steps.is_empty() {
-                        rows.extend(self.group_rows(Group {
-                            key: format!("flow:{idx}"),
-                            title: format!("{}. {}", idx + 1, story.title),
-                            subtitle: Some(story.subtitle.clone()),
-                            steps,
-                            kind: story.kind,
-                            concept_index: None,
-                        }));
-                    }
+                for idx in 0..self.map.stories.len() {
+                    rows.extend(self.story_rows(idx, "", &visible));
                 }
             }
             GroupMode::Concepts => {
-                // Dedicated AI Concept Split tab: only populated when enabled & clustered.
-                if self.concepts_enabled {
-                    if let Some(ai) = &self.ai {
-                        let visible_set: HashSet<ItemId> = visible_ids.iter().copied().collect();
-                        let mut covered: HashSet<ItemId> = HashSet::new();
-
-                        for (idx, chapter) in ai.chapters.iter().enumerate() {
-                            if self.concept_focus.is_some_and(|fc| fc != idx) {
-                                continue;
-                            }
-                            let ids: Vec<ItemId> = chapter
-                                .item_ids
-                                .iter()
-                                .copied()
-                                .filter(|id| visible_set.contains(id))
-                                .collect();
-                            if ids.is_empty() {
-                                continue;
-                            }
-                            for &id in &ids {
-                                covered.insert(id);
-                            }
-                            let key = format!("concept:{idx}");
-                            let dep_note = if chapter.depends_on.is_empty() {
-                                String::new()
-                            } else {
-                                let deps: Vec<String> = chapter
-                                    .depends_on
-                                    .iter()
-                                    .map(|d| format!("#{}", d + 1))
-                                    .collect();
-                                format!(" [builds on {}]", deps.join(", "))
-                            };
-                            rows.extend(self.plain_group(key,
-                                format!("{}. {}", idx + 1, chapter.title),
-                                Some(format!("{}{dep_note}", chapter.intent)),
-                                ids,
-                                Some(idx)));
+                if let Some(ai) = self.ai.as_ref().filter(|_| self.concepts_enabled) {
+                    let visible: HashSet<ItemId> = visible_ids.iter().copied().collect();
+                    for (idx, concept) in ai.concepts.iter().enumerate() {
+                        if self.concept_focus.is_none_or(|focus| focus == idx) {
+                            rows.extend(self.concept_rows(
+                                Some(idx),
+                                format!("{}. {}", idx + 1, concept.title),
+                                Some(concept.intent.clone()),
+                                &concept.stories,
+                                &visible,
+                            ));
                         }
-
-                        if self.concept_focus.is_none() {
-                            let ungrouped: Vec<ItemId> = visible_ids
-                                .iter()
-                                .copied()
-                                .filter(|id| !covered.contains(id))
-                                .collect();
-                            if !ungrouped.is_empty() {
-                                rows.extend(self.plain_group("concept:other".into(),
-                                    "Other / Uncategorized".into(),
-                                    Some("Standalone config/docs or unclustered items".into()),
-                                    ungrouped,
-                                    None));
-                            }
-                        }
+                    }
+                    if self.concept_focus.is_none() {
+                        let placed: HashSet<usize> =
+                            ai.concepts.iter().flat_map(|c| &c.stories).copied().collect();
+                        let rest: Vec<usize> = (0..self.map.stories.len())
+                            .filter(|s| !placed.contains(s))
+                            .collect();
+                        let title = "Everything else".to_string();
+                        rows.extend(self.concept_rows(None, title, None, &rest, &visible));
                     }
                 }
             }
@@ -576,7 +526,7 @@ impl AppState {
                 }
                 for (crate_name, ids) in by_crate {
                     let key = format!("crate:{crate_name}");
-                    rows.extend(self.plain_group(key, crate_name, None, ids, None));
+                    rows.extend(self.plain_group(key, crate_name, None, ids));
                 }
             }
             GroupMode::Files => {
@@ -590,7 +540,7 @@ impl AppState {
                 for (path, mut ids) in by_file {
                     ids.sort_by_key(|&id| self.map.items[id].start_line());
                     let key = format!("file:{path}");
-                    rows.extend(self.plain_group(key, path, None, ids, None));
+                    rows.extend(self.plain_group(key, path, None, ids));
                 }
             }
         }
@@ -681,10 +631,8 @@ impl AppState {
         if *key == self.doc_key {
             return;
         }
-        let risk = |id: ItemId| {
-            let flag = self.ai.as_ref()?.risk_flags.get(&id)?;
-            Some(format!("AI: {}", flag.reason))
-        };
+        let no_flags = HashMap::new();
+        let flags = self.ai.as_ref().map_or(&no_flags, |ai| &ai.risk_flags);
         self.doc = Doc::build(
             &self.map,
             steps,
@@ -694,7 +642,7 @@ impl AppState {
                 full: self.expand_full_symbol,
                 reviewed: &self.reviewed,
                 folds: &self.folds,
-                risk: &risk,
+                flags,
             },
         );
         self.doc_key = key.clone();
@@ -727,7 +675,6 @@ impl AppState {
         title: String,
         subtitle: Option<String>,
         ids: Vec<ItemId>,
-        concept_index: Option<usize>,
     ) -> Vec<MapRow> {
         let steps = ids.into_iter().map(|item| FlowStep {
             item,
@@ -741,8 +688,70 @@ impl AppState {
             subtitle,
             steps: steps.collect(),
             kind: StoryKind::Behavior,
-            concept_index,
+            concept_index: None,
         })
+    }
+
+    fn visible_steps(&self, story: usize, visible: &HashSet<ItemId>) -> Vec<FlowStep> {
+        let shown = |s: &&FlowStep| {
+            visible.contains(&s.item) || s.attached.iter().any(|a| visible.contains(a))
+        };
+        let steps = &self.map.stories[story].steps;
+        steps.iter().filter(shown).cloned().collect()
+    }
+
+    /// A story as a group; empty when filters hide all of it.
+    fn story_rows(&self, index: usize, indent: &str, visible: &HashSet<ItemId>) -> Vec<MapRow> {
+        let story = &self.map.stories[index];
+        let steps = self.visible_steps(index, visible);
+        if steps.is_empty() {
+            return Vec::new();
+        }
+        self.group_rows(Group {
+            key: format!("flow:{index}"),
+            title: format!("{indent}{}. {}", index + 1, story.title),
+            subtitle: Some(story.subtitle.clone()),
+            steps,
+            kind: story.kind,
+            concept_index: None,
+        })
+    }
+
+    /// A heading for the whole concept, then its stories as in the Flow view.
+    fn concept_rows(
+        &self,
+        index: Option<usize>,
+        title: String,
+        subtitle: Option<String>,
+        stories: &[usize],
+        visible: &HashSet<ItemId>,
+    ) -> Vec<MapRow> {
+        let steps: Vec<FlowStep> = stories
+            .iter()
+            .flat_map(|&s| self.visible_steps(s, visible))
+            .collect();
+        if steps.is_empty() {
+            return Vec::new();
+        }
+        let key = index.map_or("concept:other".to_string(), |i| format!("concept:{i}"));
+        let collapsed = self.collapsed_groups.contains(&key);
+        let done = |s: &&FlowStep| self.reviewed.contains(&s.item);
+        let mut rows = vec![MapRow::GroupHeader {
+            key,
+            title,
+            subtitle,
+            reviewed_count: steps.iter().filter(done).count(),
+            steps,
+            kind: StoryKind::Behavior,
+            collapsed,
+            concept_index: index,
+        }];
+        if !collapsed {
+            for &s in stories {
+                rows.extend(self.story_rows(s, "  ", visible));
+            }
+        }
+        rows
     }
 
     fn group_rows(&self, group: Group) -> Vec<MapRow> {
@@ -875,7 +884,7 @@ impl AppState {
             }
             FocusPane::Code => self.scroll_code(-1_000_000),
             FocusPane::AiDrawer => {
-                self.qa_follow_tail = false;
+                self.qa_show_latest = false;
                 self.qa_scroll = 0;
             }
         }
@@ -891,7 +900,8 @@ impl AppState {
                 self.scroll_code(1_000_000);
             }
             FocusPane::AiDrawer => {
-                self.qa_follow_tail = true;
+                self.qa_show_latest = false;
+                self.qa_scroll = usize::MAX;
             }
         }
         self.dirty = true;
@@ -991,6 +1001,47 @@ impl AppState {
         self.select_item_at_or_after(start);
     }
 
+    /// Selects the search hit whose name fits best; without one, the first hit stays selected.
+    pub fn select_best_match(&mut self) {
+        let query = self.search_query.trim().to_ascii_lowercase();
+        if query.is_empty() {
+            return;
+        }
+        let mut best: Option<(u8, String, ItemId)> = None;
+        for row in &self.rows {
+            let MapRow::GroupHeader { key, steps, .. } = row else {
+                continue;
+            };
+            for step in steps {
+                let item = &self.map.items[step.item];
+                let name = item.name.to_ascii_lowercase();
+                let rank = if name == query || item.label().to_ascii_lowercase() == query {
+                    0
+                } else if name.starts_with(&query) {
+                    1
+                } else if name.contains(&query) {
+                    2
+                } else {
+                    continue;
+                };
+                // Later groups win ties: a concept's own heading comes before its stories
+                if best.as_ref().is_none_or(|(r, _, id)| rank < *r || *id == step.item) {
+                    best = Some((rank, key.clone(), step.item));
+                }
+            }
+        }
+        let Some((_, key, target)) = best else {
+            return;
+        };
+        if self.collapsed_groups.remove(&key) {
+            self.rebuild_rows();
+        }
+        let is_target = |r: &MapRow| matches!(r, MapRow::Item { id, .. } if *id == target);
+        if let Some(row) = self.rows.iter().position(is_target) {
+            self.select_row(row);
+        }
+    }
+
     pub fn jump_to_item(&mut self, target_id: ItemId, record_history: bool) {
         if record_history {
             if let Some(place) = self.current_place().filter(|p| p.item != target_id) {
@@ -1048,6 +1099,10 @@ impl AppState {
                 need_rebuild = true;
             }
             // Open just the group holding the target
+            // (in Concepts, a story inside a concept)
+            if let Some(story) = self.story_of(target_id) {
+                need_rebuild |= self.collapsed_groups.remove(&format!("flow:{story}"));
+            }
             let holder = self.rows.iter().find_map(|r| match r {
                 MapRow::GroupHeader {
                     key,
@@ -1193,7 +1248,7 @@ impl AppState {
                 let title = self
                     .ai
                     .as_ref()
-                    .and_then(|ai| ai.chapters.get(ci))
+                    .and_then(|ai| ai.concepts.get(ci))
                     .map(|c| c.title.clone())
                     .unwrap_or_default();
                 self.concept_focus = Some(ci);
@@ -1238,7 +1293,7 @@ impl AppState {
             Some(CodeViewTarget::ConceptOverview(ci)) => self
                 .ai
                 .as_ref()
-                .and_then(|ai| ai.chapters.get(*ci))
+                .and_then(|ai| ai.concepts.get(*ci))
                 .map(|ch| ch.item_ids.len() + 20)
                 .unwrap_or(0),
             Some(CodeViewTarget::ExternalCaller { lines, .. }) => lines.len(),
@@ -1355,10 +1410,10 @@ impl AppState {
 
     pub fn scroll_ai_drawer(&mut self, delta: isize) {
         if delta < 0 {
-            self.qa_follow_tail = false;
+            self.qa_show_latest = false;
             self.qa_scroll = self.qa_scroll.saturating_sub(delta.unsigned_abs());
         } else if delta > 0 {
-            self.qa_follow_tail = false;
+            self.qa_show_latest = false;
             self.qa_scroll = self.qa_scroll.saturating_add(delta as usize);
         }
         self.dirty = true;
@@ -1454,6 +1509,7 @@ pub fn gamma() -> u32 { 3 }
                 head_ref: None,
                 title: "test".into(),
                 description: None,
+                other_base: None,
             },
             &[file],
             &AnalyzeOptions {

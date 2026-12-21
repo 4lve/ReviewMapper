@@ -6,11 +6,12 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
 };
 
-use crate::model::{ChangeKind, ImpactCategory, RiskSeverity, StoryKind, SymbolKind};
+use crate::model::{ImpactCategory, ReviewItem, StoryKind, SymbolKind};
 use crate::tui::highlight::highlight_plain_code_line;
 use crate::tui::markdown::render_markdown;
 use crate::tui::story::{
     change_color, hazard_color, render_description, render_peek, render_story_pane,
+    severity_color,
 };
 use crate::tui::state::{
     AppState, CodeViewTarget, FocusPane, GroupMode, LinkChoice, MapRow, ModalState,
@@ -142,6 +143,17 @@ fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
     let total = state.map.items.len();
     let progress = format!("{}/{total} reviewed", state.reviewed.len());
 
+    let stack_hint = match &state.map.target.other_base {
+        Some(o) if o.included => Span::styled(
+            format!("includes {}, [b] leaves it out  │  ", o.branch),
+            Style::default().fg(COLOR_YELLOW),
+        ),
+        Some(o) => Span::styled(
+            format!("[b] compare with {}  │  ", o.branch),
+            Style::default().fg(COLOR_MUTED),
+        ),
+        None => Span::raw(""),
+    };
     let line1 = Line::from(vec![
         Span::styled(
             " REVIEW-MAPPER ",
@@ -171,6 +183,7 @@ fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
             format!("  │  {progress}  │  "),
             Style::default().fg(COLOR_MUTED),
         ),
+        stack_hint,
         ai_badge,
     ]);
 
@@ -206,7 +219,7 @@ fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
     ));
 
     if let Some(ci) = state.concept_focus {
-        let total = state.ai.as_ref().map(|a| a.chapters.len()).unwrap_or(0);
+        let total = state.ai.as_ref().map(|a| a.concepts.len()).unwrap_or(0);
         tab_spans.push(Span::raw(" "));
         tab_spans.push(Span::styled(
             format!(" [f]CONCEPT {}/{total} ", ci + 1),
@@ -295,7 +308,7 @@ fn render_map_pane(f: &mut Frame, state: &mut AppState, area: Rect) {
     let title = if state.group_mode == GroupMode::Concepts {
         if state.concepts_enabled {
             if let Some(ai) = &state.ai {
-                format!(" {focus_dot}Concepts ({})  [a]off [C]re-run ", ai.chapters.len())
+                format!(" {focus_dot}Concepts ({})  [a]off [C]re-run ", ai.concepts.len())
             } else {
                 format!(" {focus_dot}Concepts ")
             }
@@ -385,13 +398,11 @@ fn map_rows(state: &AppState, width: usize) -> Vec<ListItem<'static>> {
                             .add_modifier(Modifier::BOLD),
                     ),
                 ];
-                let risky = state.ai.as_ref().and_then(|ai| ai.risk_flags.get(id));
-                let mark = item.hazards.first().map(|h| hazard_color(h.kind));
-                let mark = mark.or(risky.map(|r| match r.severity {
-                    RiskSeverity::High => COLOR_RED,
-                    RiskSeverity::Medium => COLOR_YELLOW,
-                    RiskSeverity::Low => COLOR_MUTED,
-                }));
+                let flags = state.ai.as_ref().and_then(|ai| ai.risk_flags.get(id));
+                let worst = flags.and_then(|f| f.iter().map(|f| f.severity).min());
+                let mark = worst
+                    .map(severity_color)
+                    .or(item.hazards.first().map(|h| hazard_color(h.kind)));
                 if let Some(color) = mark {
                     left.push(Span::styled("▲ ", Style::default().fg(color)));
                 }
@@ -521,128 +532,44 @@ fn render_code_pane(f: &mut Frame, state: &mut AppState, area: Rect) {
 }
 
 fn render_concepts_prompt_card(f: &mut Frame, state: &AppState, area: Rect) {
-    let mut lines: Vec<Line> = vec![Line::from("")];
-
-    if state.ai_clustering {
-        lines.push(Line::from(vec![
-            Span::styled(
-                " ⟳ AI CONCEPT SPLIT RUNNING ",
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(COLOR_YELLOW)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!(
-                "Analyzing {} items across {} files with `{}`…",
-                state.map.stats.total_items,
-                state.map.stats.total_files,
-                state.ai_backend_name
-            ),
-            Style::default().fg(Color::White),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Related changes will be grouped into ordered concepts (foundations → logic → wiring → tests) and cached automatically.",
-            Style::default().fg(COLOR_MUTED),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Tip: You can keep reviewing in [1]Flow or [2]Impact while this runs.",
-            Style::default().fg(COLOR_CYAN),
-        )));
+    let backend = &state.ai_backend_name;
+    let (heading, text) = if state.ai_clustering {
+        (
+            format!("{backend} is grouping the stories…"),
+            "This takes up to a minute or two on large changes. Keep reading in [1] Flow; \
+             you'll get a message when it's done.",
+        )
     } else if let Some(ai) = &state.ai {
-        lines.push(Line::from(Span::styled(
-            " AI CONCEPT SPLIT — PAUSED ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_MUTED)
-                .add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!(
-                "{} cached concepts ready (generated by `{}`).",
-                ai.chapters.len(),
-                ai.backend
-            ),
-            Style::default().fg(Color::White),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled("[Enter]", Style::default().fg(COLOR_GREEN).add_modifier(Modifier::BOLD)),
-            Span::raw(" or "),
-            Span::styled("[a]", Style::default().fg(COLOR_GREEN).add_modifier(Modifier::BOLD)),
-            Span::raw("  Enable AI Concepts"),
-        ]));
-        lines.push(Line::from(vec![
-            Span::styled("[C]", Style::default().fg(COLOR_YELLOW).add_modifier(Modifier::BOLD)),
-            Span::raw("           Re-run & refresh concepts"),
-        ]));
-    } else if state.ai_backend_name == "none" {
-        lines.push(Line::from(Span::styled(
-            " AI CONCEPT SPLIT — NO BACKEND ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_RED)
-                .add_modifier(Modifier::BOLD),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "No local AI CLI found (`agy` or `claude`). Install one or omit `--ai none`.",
-            Style::default().fg(COLOR_MUTED),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "Use [1]Flow for stories in call order, without AI.",
-            Style::default().fg(COLOR_CYAN),
-        )));
+        (
+            format!("{} concepts ready", ai.concepts.len()),
+            "Enter shows them. C asks the AI again.",
+        )
+    } else if backend == "none" {
+        (
+            "No AI available".to_string(),
+            "Concepts need the claude or agy CLI. [1] Flow has the same code in call order \
+             without it.",
+        )
     } else {
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!(" AI CONCEPT SPLIT ({}) — OFF ", state.ai_backend_name),
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(COLOR_PURPLE)
-                    .add_modifier(Modifier::BOLD),
-            ),
-        ]));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            format!(
-                "Split {} changed items across {} files into distinct concepts ordered for review.",
-                state.map.stats.total_items, state.map.stats.total_files
-            ),
-            Style::default().fg(Color::White),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(Span::styled(
-            "• Groups related types, impls, wiring & covering tests together",
-            Style::default().fg(COLOR_MUTED),
-        )));
-        lines.push(Line::from(Span::styled(
-            "• Orders concepts from foundations to orchestration",
-            Style::default().fg(COLOR_MUTED),
-        )));
-        lines.push(Line::from(Span::styled(
-            "• Cached automatically per diff fingerprint",
-            Style::default().fg(COLOR_MUTED),
-        )));
-        lines.push(Line::from(""));
-        lines.push(Line::from(vec![
-            Span::styled("[Enter]", Style::default().fg(COLOR_GREEN).add_modifier(Modifier::BOLD)),
-            Span::raw(" / "),
-            Span::styled("[a]", Style::default().fg(COLOR_GREEN).add_modifier(Modifier::BOLD)),
-            Span::raw(" / "),
-            Span::styled("[C]", Style::default().fg(COLOR_GREEN).add_modifier(Modifier::BOLD)),
-            Span::raw("  Enable & cluster concepts"),
-        ]));
-    }
-
-    let p = Paragraph::new(lines).wrap(Wrap { trim: false });
-    f.render_widget(p, area);
+        (
+            format!("Enter: group the stories with {backend}"),
+            "Sorts the stories into a few named concepts, in the order to read them, and marks \
+             possible defects under the line they're about. The code itself stays in call order. \
+             Cached until the change does.",
+        )
+    };
+    let lines = vec![
+        Line::from(""),
+        Line::from(Span::styled(
+            heading,
+            Style::default()
+                .fg(COLOR_PURPLE)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(text),
+    ];
+    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
 }
 
 fn render_concept_overview_pane(
@@ -657,10 +584,10 @@ fn render_concept_overview_pane(
     let Some(ai) = &state.ai else {
         return;
     };
-    let Some(concept) = ai.chapters.get(concept_idx) else {
+    let Some(concept) = ai.concepts.get(concept_idx) else {
         return;
     };
-    let total_concepts = ai.chapters.len();
+    let total_concepts = ai.concepts.len();
     let focus_dot = if focused { "● " } else { "" };
 
     let outer = Block::default()
@@ -675,234 +602,107 @@ fn render_concept_overview_pane(
     let inner = outer.inner(area);
     f.render_widget(outer, area);
 
-    let mut reviewed = 0usize;
-    let mut adds = 0usize;
-    let mut dels = 0usize;
-    let mut hazard_items = 0usize;
-    let mut test_items = 0usize;
-    let mut files = std::collections::BTreeSet::new();
-
-    for &id in &concept.item_ids {
-        if state.reviewed.contains(&id) {
-            reviewed += 1;
-        }
-        if let Some(it) = state.map.item(id) {
-            adds += it.additions;
-            dels += it.deletions;
-            if !it.hazards.is_empty() {
-                hazard_items += 1;
-            }
-            if it.category == ImpactCategory::Tests {
-                test_items += 1;
-            }
-            files.insert(it.file_path.as_str());
-        }
+    let muted = Style::default().fg(COLOR_MUTED);
+    let heading = |text: &str| {
+        let style = Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD);
+        Line::from(Span::styled(text.to_string(), style))
+    };
+    // Steps, as the list counts them; attached parts are marked along with their step
+    let steps = concept.stories.iter().flat_map(|&s| &state.map.stories[s].steps);
+    let (mut done, mut total_steps) = (0, 0);
+    for step in steps {
+        total_steps += 1;
+        done += usize::from(state.reviewed.contains(&step.item));
     }
+    let items: Vec<&ReviewItem> = concept.item_ids.iter().map(|&id| &state.map.items[id]).collect();
+    let files: std::collections::BTreeSet<&str> =
+        items.iter().map(|i| i.file_path.as_str()).collect();
 
-    let mut meta_lines = vec![Line::from(vec![
-        Span::styled(
-            format!(" CONCEPT {}/{total_concepts} ", concept_idx + 1),
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_PURPLE)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            concept.intent.clone(),
-            Style::default().fg(Color::White),
-        ),
-    ])];
-
-    let mut stats_spans = vec![
-        Span::styled(
-            format!("Reviewed {reviewed}/{}", concept.item_ids.len()),
-            Style::default().fg(if reviewed == concept.item_ids.len() {
-                COLOR_GREEN
-            } else {
-                COLOR_CYAN
-            }),
-        ),
-        Span::styled("  ·  ", Style::default().fg(COLOR_BORDER_DIM)),
-        Span::styled(format!("+{adds}"), Style::default().fg(COLOR_GREEN)),
-        Span::raw("/"),
-        Span::styled(format!("-{dels}"), Style::default().fg(COLOR_RED)),
-        Span::styled(
-            format!("  ·  {} files  ·  {test_items} tests", files.len()),
-            Style::default().fg(COLOR_MUTED),
-        ),
+    let mut body = vec![
+        Line::from(Span::styled(concept.intent.clone(), Style::default().fg(Color::White))),
+        Line::from(vec![
+            Span::styled(
+                format!("+{}", items.iter().map(|i| i.additions).sum::<usize>()),
+                Style::default().fg(COLOR_GREEN),
+            ),
+            Span::styled(
+                format!(" -{}", items.iter().map(|i| i.deletions).sum::<usize>()),
+                Style::default().fg(COLOR_RED),
+            ),
+            Span::styled(
+                format!(" in {} files, {done}/{total_steps} steps reviewed", files.len()),
+                muted,
+            ),
+        ]),
     ];
-    if hazard_items > 0 {
-        stats_spans.push(Span::styled(
-            format!("  ·  ▲ {hazard_items} hazards"),
-            Style::default().fg(COLOR_ORANGE).add_modifier(Modifier::BOLD),
-        ));
-    }
-    if !concept.depends_on.is_empty() {
-        let dep_labels: Vec<String> = concept
-            .depends_on
-            .iter()
-            .filter_map(|&d| ai.chapters.get(d).map(|c| format!("#{} {}", d + 1, truncate_str(&c.title, 26))))
-            .collect();
-        if !dep_labels.is_empty() {
-            stats_spans.push(Span::styled(
-                format!("  ·  Builds on: {}", dep_labels.join(", ")),
-                Style::default().fg(COLOR_YELLOW),
-            ));
-        }
-    }
-    meta_lines.push(Line::from(stats_spans));
-
-    meta_lines.push(Line::from(vec![
-        Span::styled("[j]", Style::default().fg(COLOR_GREEN).add_modifier(Modifier::BOLD)),
-        Span::styled(" start reading  ·  ", Style::default().fg(COLOR_MUTED)),
-        Span::styled("[f]", Style::default().fg(COLOR_PURPLE).add_modifier(Modifier::BOLD)),
-        Span::styled(" isolate only this concept  ·  ", Style::default().fg(COLOR_MUTED)),
-        Span::styled("[M]", Style::default().fg(COLOR_CYAN).add_modifier(Modifier::BOLD)),
-        Span::styled(" mark concept reviewed", Style::default().fg(COLOR_MUTED)),
-    ]));
-
-    let meta_h = (count_wrapped_lines(&meta_lines, inner.width as usize) as u16 + 1)
-        .min(inner.height.saturating_sub(4).max(3));
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Length(meta_h), Constraint::Min(3)])
-        .split(inner);
-
-    f.render_widget(
-        Paragraph::new(meta_lines)
-            .wrap(Wrap { trim: true })
-            .block(
-                Block::default()
-                    .borders(Borders::BOTTOM)
-                    .border_style(Style::default().fg(COLOR_BORDER_DIM)),
-            ),
-        chunks[0],
-    );
-
-    let mut body: Vec<Line> = Vec::new();
-
-    // 1. Risk flags & static hazards inside this concept
-    let mut flagged: Vec<(usize, String, Color)> = Vec::new();
-    for &id in &concept.item_ids {
-        if let Some(rf) = ai.risk_flags.get(&id) {
-            let col = match rf.severity {
-                RiskSeverity::High => COLOR_RED,
-                RiskSeverity::Medium => COLOR_YELLOW,
-                RiskSeverity::Low => COLOR_CYAN,
-            };
-            flagged.push((id, format!("AI: {}", rf.reason), col));
-        } else if let Some(it) = state.map.item(id) {
-            if let Some(h) = it.hazards.first() {
-                let loc = h.line.map(|l| format!(":L{l}")).unwrap_or_default();
-                flagged.push((
-                    id,
-                    format!("{} {}{loc}", h.kind.badge(), h.detail),
-                    COLOR_ORANGE,
-                ));
-            }
-        }
-    }
-    if !flagged.is_empty() {
+    let builds_on: Vec<String> = concept
+        .depends_on
+        .iter()
+        .filter_map(|&d| Some(format!("{}. {}", d + 1, ai.concepts.get(d)?.title)))
+        .collect();
+    if !builds_on.is_empty() {
         body.push(Line::from(Span::styled(
-            "Hazards & AI Risk Flags in This Concept",
-            Style::default()
-                .fg(COLOR_ORANGE)
-                .add_modifier(Modifier::BOLD),
+            format!("Builds on {}", builds_on.join(" and ")),
+            muted,
         )));
-        for (id, note, col) in flagged.iter().take(8) {
-            if let Some(it) = state.map.item(*id) {
-                let short_sym = match &it.container {
-                    Some(c) if !c.is_empty() => format!("{c}::{}", it.name),
-                    _ => it.name.clone(),
-                };
-                body.push(Line::from(vec![
-                    Span::styled("  ▲ ", Style::default().fg(*col).add_modifier(Modifier::BOLD)),
-                    Span::styled(
-                        format!("{:<40} ", truncate_str(&short_sym, 40)),
-                        Style::default().fg(Color::White),
-                    ),
-                    Span::styled(note.clone(), Style::default().fg(*col)),
-                ]));
-            }
-        }
-        if flagged.len() > 8 {
-            body.push(Line::from(Span::styled(
-                format!("  … +{} more hazards (press [!] to filter)", flagged.len() - 8),
-                Style::default().fg(COLOR_MUTED),
-            )));
-        }
-        body.push(Line::from(""));
     }
 
-    // 2. Ordered Code Walkthrough
-    let core_count = concept.item_ids.len().saturating_sub(concept.attached_count);
-    body.push(Line::from(Span::styled(
-        format!(
-            "Ordered Code Walkthrough ({core_count} AI-ordered core · {} attached helpers/tests)",
-            concept.attached_count
-        ),
-        Style::default()
-            .fg(COLOR_CYAN)
-            .add_modifier(Modifier::BOLD),
-    )));
+    let flags: Vec<(&ReviewItem, &crate::model::RiskFlag)> = items
+        .iter()
+        .flat_map(|&i| ai.risk_flags.get(&i.id).into_iter().flatten().map(move |f| (i, f)))
+        .collect();
+    if !flags.is_empty() {
+        body.push(Line::from(""));
+        body.push(heading("Possible defects (AI, check the code)"));
+        for (item, flag) in flags {
+            let line = flag.line.unwrap_or(item.start_line());
+            body.push(Line::from(vec![
+                Span::styled("▲ ", Style::default().fg(severity_color(flag.severity))),
+                Span::styled(item.label(), Style::default().fg(Color::White)),
+                Span::styled(format!(":{line}  "), muted),
+                Span::styled(
+                    flag.reason.clone(),
+                    Style::default().fg(severity_color(flag.severity)),
+                ),
+            ]));
+        }
+    }
 
-    for (step, &id) in concept.item_ids.iter().enumerate() {
-        let Some(it) = state.map.item(id) else { continue };
-        let rev = if state.reviewed.contains(&id) { "✓" } else { "·" };
-        let rev_col = if state.reviewed.contains(&id) {
-            COLOR_GREEN
-        } else {
-            COLOR_BORDER_DIM
-        };
-        let badge_col = match it.change_kind {
-            ChangeKind::Added => COLOR_GREEN,
-            ChangeKind::Deleted => COLOR_RED,
-            ChangeKind::SignatureChanged => COLOR_YELLOW,
-            ChangeKind::Modified => COLOR_ACCENT,
-            ChangeKind::Moved => COLOR_PURPLE,
-            ChangeKind::FormattingOnly | ChangeKind::CommentsOnly => COLOR_MUTED,
-        };
-        let label = match &it.container {
-            Some(c) if !c.is_empty() => format!("{c}::{}", it.name),
-            _ => it.name.clone(),
-        };
-        let tag = if it.category == ImpactCategory::Tests {
-            " [test]"
-        } else if it.category.is_noise() {
-            " [noise]"
-        } else {
-            ""
-        };
+    body.push(Line::from(""));
+    body.push(heading("Read in this order"));
+    for &s in &concept.stories {
+        let story = &state.map.stories[s];
+        let done = story.steps.iter().all(|step| state.reviewed.contains(&step.item));
         body.push(Line::from(vec![
-            Span::styled(format!(" {:>2}. ", step + 1), Style::default().fg(COLOR_MUTED)),
-            Span::styled(format!("{rev} "), Style::default().fg(rev_col)),
             Span::styled(
-                format!("{:>3} ", it.change_kind.badge()),
-                Style::default().fg(badge_col).add_modifier(Modifier::BOLD),
+                if done { "✓ " } else { "  " },
+                Style::default().fg(COLOR_GREEN),
             ),
             Span::styled(
-                format!("{:<42} ", truncate_str(&format!("{label}{tag}"), 42)),
-                Style::default().fg(if state.reviewed.contains(&id) {
-                    COLOR_MUTED
-                } else {
-                    Color::White
-                }),
+                format!("{}. {}", s + 1, story.title),
+                if done { muted } else { Style::default().fg(Color::White) },
             ),
             Span::styled(
-                format!("+{}/-{}  ", it.additions, it.deletions),
-                Style::default().fg(COLOR_MUTED),
+                match story.steps.len() {
+                    1 => "  1 step".to_string(),
+                    n => format!("  {n} steps"),
+                },
+                muted,
             ),
-            Span::styled(it.file_path.clone(), Style::default().fg(COLOR_BORDER_DIM)),
         ]));
     }
+    body.push(Line::from(""));
+    body.push(Line::from(Span::styled(
+        "} first story   f only this concept   M mark all reviewed",
+        muted,
+    )));
 
-    let max_scroll = body.len().saturating_sub(chunks[1].height as usize);
-    let scroll = state.code_scroll.min(max_scroll);
-    f.render_widget(
-        Paragraph::new(body).scroll((scroll as u16, 0)),
-        chunks[1],
-    );
+    let total = count_wrapped_lines(&body, inner.width as usize);
+    let scroll = state.code_scroll.min(total.saturating_sub(inner.height as usize));
+    let text = Paragraph::new(body)
+        .wrap(Wrap { trim: false })
+        .scroll((scroll as u16, 0));
+    f.render_widget(text, inner);
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1016,13 +816,15 @@ fn render_ai_drawer(f: &mut Frame, state: &mut AppState, area: Rect) {
         .unwrap_or("none");
 
     let mut lines: Vec<Line> = Vec::new();
+    let mut latest = 0;
     if state.qa_history.is_empty() {
         lines.push(Line::from(Span::styled(
-            "Ask a concise question about the selected symbol (diff + hazards + callers + read-only repo access).",
+            "Ask about the code under the cursor. The AI can read the whole reviewed version of the repo.",
             Style::default().fg(COLOR_MUTED),
         )));
     } else {
         for entry in &state.qa_history {
+            latest = lines.len();
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("[{}] Q: ", entry.item_label),
@@ -1048,12 +850,10 @@ fn render_ai_drawer(f: &mut Frame, state: &mut AppState, area: Rect) {
     let history_h = area.height.saturating_sub(4) as usize;
     let total_visual_lines = count_wrapped_lines(&lines, inner_w);
     let max_scroll = total_visual_lines.saturating_sub(history_h);
-    if state.qa_follow_tail {
-        state.qa_scroll = max_scroll;
-    } else if state.qa_scroll >= max_scroll {
-        state.qa_scroll = max_scroll;
-        state.qa_follow_tail = true;
+    if state.qa_show_latest {
+        state.qa_scroll = count_wrapped_lines(&lines[..latest], inner_w);
     }
+    state.qa_scroll = state.qa_scroll.min(max_scroll);
 
     let scroll_tag = if max_scroll > 0 {
         let top = (state.qa_scroll + 1).min(total_visual_lines);
@@ -1320,6 +1120,7 @@ fn render_help_modal(f: &mut Frame, scroll: &mut usize) {
         Line::from("  { / }               Previous / next story"),
         Line::from("  Home / End          Top / bottom"),
         Line::from("  i                   Author's PR or commit description"),
+        Line::from("  b                   With / without the branch this one is stacked on"),
         Line::from(""),
         help_heading("On a line of code"),
         Line::from("  Enter               Show definitions of every name on the line,"),
@@ -1346,11 +1147,11 @@ fn render_help_modal(f: &mut Frame, scroll: &mut usize) {
                 .fg(COLOR_PURPLE)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from("  C                   Run / re-run AI concept split & risk flags (cached)"),
-        Line::from("  ?                   Toggle quick Markdown AI Q&A drawer"),
-        Line::from("  A / F3              Drop into native interactive agy/claude (resumes!)"),
-        Line::from("  Z / F2 (or z in AI) Fullscreen AI Context Drawer (Esc/z exits)"),
-        Line::from("  ↑/↓ Ctrl+u/d PgUp/Dn Scroll AI drawer (works while typing too!)"),
+        Line::from("  C                   Group stories into concepts, flag possible defects"),
+        Line::from("  ?                   Ask about the line under the cursor"),
+        Line::from("  A / F3              Continue in the agy / claude terminal app"),
+        Line::from("  Z / F2 (or z in AI) Fullscreen AI drawer (Esc/z exits)"),
+        Line::from("  ↑/↓ Ctrl+u/d PgUp/Dn Scroll AI drawer, also while typing"),
         Line::from("  H                   Send symbol anchor + note to live `hc` terminal"),
         Line::from("  q / Ctrl+c          Quit (reviewed state persists automatically)"),
     ];
@@ -1488,6 +1289,7 @@ mod tests {
                 head_ref: None,
                 title: "feat: test render".into(),
                 description: None,
+                other_base: None,
             },
             &[file],
             &AnalyzeOptions {
@@ -1514,12 +1316,12 @@ mod tests {
 
         app.ai = Some(crate::model::AiEnrichment {
             backend: "test".into(),
-            chapters: vec![crate::model::AiChapter {
+            concepts: vec![crate::model::AiConcept {
                 title: "Core API".into(),
                 intent: "Adds Foo::b and updates bar".into(),
                 depends_on: vec![],
+                stories: vec![0],
                 item_ids: vec![0, 1],
-                attached_count: 0,
             }],
             risk_flags: std::collections::HashMap::new(),
         });
@@ -1569,7 +1371,7 @@ mod tests {
     }
 
     #[test]
-    fn ai_drawer_follow_tail_shows_end_of_long_wrapped_answer() {
+    fn ai_drawer_opens_a_long_answer_at_its_question() {
         let map = analyze_diff(
             DiffTarget {
                 repo_root: PathBuf::from("."),
@@ -1578,6 +1380,7 @@ mod tests {
                 head_ref: None,
                 title: "test".into(),
                 description: None,
+                other_base: None,
             },
             &[],
             &AnalyzeOptions {
@@ -1587,7 +1390,7 @@ mod tests {
         );
         let mut app = AppState::new(map, "claude".into());
         app.ai_drawer_open = true;
-        app.qa_follow_tail = true;
+        app.qa_show_latest = true;
         let mut answer = String::new();
         for i in 0..14 {
             answer.push_str(&format!(
@@ -1616,10 +1419,8 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(
-            screen.contains("END_SENTINEL"),
-            "Expected END_SENTINEL to be visible in AI drawer tail, got:\n{screen}"
-        );
+        assert!(screen.contains("How does it work?"), "{screen}");
+        assert!(!screen.contains("END_SENTINEL"), "{screen}");
 
         // Scroll up to top and toggle fullscreen AI drawer
         app.scroll_ai_drawer(-100);

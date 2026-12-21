@@ -8,13 +8,16 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::ai::{
-    AiBackend, CLUSTER_JSON_SCHEMA, QaResponse, build_anchored_qa_prompt, build_cluster_prompt,
+    AiBackend, CLUSTER_JSON_SCHEMA, QaResponse, Question, build_anchored_qa_prompt, build_cluster_prompt,
     parse_enrichment_json,
 };
-use crate::model::{AiEnrichment, ItemId, ReviewMap};
+use crate::git::reviewed_checkout;
+use crate::model::{AiEnrichment, ReviewMap};
 
-const AI_CLUSTER_TIMEOUT: Duration = Duration::from_secs(120);
-const AI_QA_TIMEOUT: Duration = Duration::from_secs(90);
+const AI_CLUSTER_TIMEOUT: Duration = Duration::from_secs(300);
+const AI_QA_TIMEOUT: Duration = Duration::from_secs(180);
+/// Linux caps a single argument at 128 KiB.
+const MAX_ARGV_PROMPT: usize = 110 * 1024;
 
 pub fn binary_exists(name: &str) -> bool {
     Command::new("which")
@@ -43,7 +46,7 @@ impl AiBackend for AgyBackend {
     }
 
     fn cluster_and_flag(&self, map: &ReviewMap) -> Result<AiEnrichment> {
-        let prompt = clamp_argv_prompt(&build_cluster_prompt(map), 64 * 1024);
+        let prompt = build_cluster_prompt(map, MAX_ARGV_PROMPT);
         let stdout = run_cli(
             "agy",
             &[
@@ -52,7 +55,7 @@ impl AiBackend for AgyBackend {
                 "--effort",
                 "low",
                 "--print-timeout",
-                "115s",
+                "295s",
                 "--output-format",
                 "json",
                 "--json-schema",
@@ -65,11 +68,11 @@ impl AiBackend for AgyBackend {
             AI_CLUSTER_TIMEOUT,
         )?;
         let json_payload = extract_structured_json(&stdout)?;
-        parse_enrichment_json("agy", &json_payload, map.items.len())
+        parse_enrichment_json("agy", &json_payload, map)
     }
 
-    fn ask_anchored(&self, map: &ReviewMap, item_id: ItemId, question: &str) -> Result<QaResponse> {
-        let prompt = clamp_argv_prompt(&build_anchored_qa_prompt(map, item_id, question), 64 * 1024);
+    fn ask_anchored(&self, map: &ReviewMap, question: &Question) -> Result<QaResponse> {
+        let prompt = clamp_argv_prompt(&build_anchored_qa_prompt(map, question), MAX_ARGV_PROMPT);
         let stdout = run_cli(
             "agy",
             &[
@@ -78,14 +81,14 @@ impl AiBackend for AgyBackend {
                 "--effort",
                 "low",
                 "--print-timeout",
-                "85s",
+                "175s",
                 "--output-format",
                 "json",
                 "--print",
                 &prompt,
             ],
             None,
-            &map.target.repo_root,
+            &reviewed_checkout(&map.target)?,
             AI_QA_TIMEOUT,
         )?;
         extract_qa_response(&stdout)
@@ -110,7 +113,7 @@ impl AiBackend for ClaudeBackend {
     }
 
     fn cluster_and_flag(&self, map: &ReviewMap) -> Result<AiEnrichment> {
-        let prompt = build_cluster_prompt(map);
+        let prompt = build_cluster_prompt(map, 160 * 1024);
         let stdout = run_cli(
             "claude",
             &[
@@ -131,11 +134,11 @@ impl AiBackend for ClaudeBackend {
             AI_CLUSTER_TIMEOUT,
         )?;
         let json_payload = extract_structured_json(&stdout)?;
-        parse_enrichment_json("claude", &json_payload, map.items.len())
+        parse_enrichment_json("claude", &json_payload, map)
     }
 
-    fn ask_anchored(&self, map: &ReviewMap, item_id: ItemId, question: &str) -> Result<QaResponse> {
-        let prompt = build_anchored_qa_prompt(map, item_id, question);
+    fn ask_anchored(&self, map: &ReviewMap, question: &Question) -> Result<QaResponse> {
+        let prompt = build_anchored_qa_prompt(map, question);
         // Omit `--no-session-persistence` on Q&A so the returned `session_id` can be promoted
         // seamlessly into a full interactive `claude --resume <id>` session when pressing `A`!
         let stdout = run_cli(
@@ -153,7 +156,7 @@ impl AiBackend for ClaudeBackend {
                 "Read,Grep,Glob",
             ],
             Some(&prompt),
-            &map.target.repo_root,
+            &reviewed_checkout(&map.target)?,
             AI_QA_TIMEOUT,
         )?;
         extract_qa_response(&stdout)
@@ -324,7 +327,7 @@ fn check_envelope_error(val: &Value) -> Result<()> {
 fn extract_structured_from_object(val: &Value) -> Result<Option<String>> {
     check_envelope_error(val)?;
 
-    if val.get("chapters").is_some() {
+    if val.get("concepts").is_some() {
         return Ok(Some(val.to_string()));
     }
     if let Some(so) = val.get("structured_output") {
@@ -337,7 +340,7 @@ fn extract_structured_from_object(val: &Value) -> Result<Option<String>> {
     }
     for key in ["result", "response", "text", "output", "content"] {
         if let Some(inner) = val.get(key) {
-            if inner.get("chapters").is_some() {
+            if inner.get("concepts").is_some() {
                 return Ok(Some(inner.to_string()));
             }
             if let Some(s) = inner.as_str() {
@@ -364,12 +367,12 @@ pub fn extract_structured_json(raw: &str) -> Result<String> {
                     return Ok(found);
                 }
             }
-            bail!("AI JSON array envelope did not contain `chapters` or `structured_output`");
+            bail!("AI JSON array envelope did not contain `concepts` or `structured_output`");
         }
         if let Some(found) = extract_structured_from_object(&val)? {
             return Ok(found);
         }
-        bail!("AI JSON envelope did not contain `chapters` or `structured_output`");
+        bail!("AI JSON envelope did not contain `concepts` or `structured_output`");
     }
 
     extract_balanced_json_object(raw.trim())
@@ -474,7 +477,7 @@ pub fn extract_text_response(raw: &str) -> Result<String> {
     Ok(out)
 }
 
-/// Finds a balanced top-level JSON object containing `"chapters"` inside a text/markdown blob
+/// Finds a balanced top-level JSON object containing `"concepts"` inside a text/markdown blob
 /// (avoids breaking if prose outside the JSON contains braces).
 fn extract_balanced_json_object(text: &str) -> Result<String> {
     let bytes = text.as_bytes();
@@ -505,7 +508,7 @@ fn extract_balanced_json_object(text: &str) -> Result<String> {
                             if depth == 0 {
                                 let candidate = &text[start..=j];
                                 if let Ok(v) = serde_json::from_str::<Value>(candidate) {
-                                    if v.get("chapters").is_some() {
+                                    if v.get("concepts").is_some() {
                                         return Ok(candidate.to_string());
                                     }
                                 }
@@ -520,7 +523,7 @@ fn extract_balanced_json_object(text: &str) -> Result<String> {
         }
         i += 1;
     }
-    bail!("AI response did not contain a valid JSON object with `chapters`")
+    bail!("AI response did not contain a valid JSON object with `concepts`")
 }
 
 #[cfg(test)]
@@ -529,20 +532,20 @@ mod tests {
 
     #[test]
     fn unwraps_claude_array_structured_output_envelope() {
-        let raw = r#"[{"type":"system","subtype":"init"},{"type":"assistant","message":{"content":[]}},{"type":"result","is_error":false,"result":"{\"chapters\":[]}","structured_output":{"chapters":[{"title":"Storage","intent":"Unify engine","item_ids":[0,1]}],"risk_flags":[]}}]"#;
-        let inner = extract_structured_json(raw).unwrap();
-        let enriched = parse_enrichment_json("claude", &inner, 3).unwrap();
-        assert_eq!(enriched.chapters.len(), 1);
-        assert_eq!(enriched.chapters[0].title, "Storage");
-        assert_eq!(enriched.chapters[0].item_ids, vec![0, 1]);
+        let raw = r#"[{"type":"system","subtype":"init"},{"type":"assistant","message":{"content":[]}},{"type":"result","is_error":false,"result":"{\"concepts\":[]}","structured_output":{"concepts":[{"title":"Storage","intent":"Unify engine","stories":[0,1]}],"risk_flags":[]}}]"#;
+        let json = extract_structured_json(raw).unwrap();
+        let enriched: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(enriched["concepts"].as_array().unwrap().len(), 1);
+        assert_eq!(enriched["concepts"][0]["title"], "Storage");
+        assert_eq!(enriched["concepts"][0]["stories"], serde_json::json!([0, 1]));
     }
 
     #[test]
     fn unwraps_agy_envelope_with_leading_warning_line() {
-        let raw = "warning: --mode plan notice\n{\"status\":\"SUCCESS\",\"response\":\"...\",\"structured_output\":{\"chapters\":[{\"title\":\"Entity Store\",\"intent\":\"Dedicated columns\",\"item_ids\":[0]}],\"risk_flags\":[]}}";
-        let inner = extract_structured_json(raw).unwrap();
-        let enriched = parse_enrichment_json("agy", &inner, 2).unwrap();
-        assert_eq!(enriched.chapters[0].title, "Entity Store");
+        let raw = "warning: --mode plan notice\n{\"status\":\"SUCCESS\",\"response\":\"...\",\"structured_output\":{\"concepts\":[{\"title\":\"Entity Store\",\"intent\":\"Dedicated columns\",\"stories\":[0]}],\"risk_flags\":[]}}";
+        let json = extract_structured_json(raw).unwrap();
+        let enriched: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(enriched["concepts"][0]["title"], "Entity Store");
     }
 
     #[test]
@@ -560,14 +563,14 @@ mod tests {
     }
 
     #[test]
-    fn unwraps_fenced_result_string_and_dedups_ids() {
-        let raw = r#"{"result":"Here is {note}:\n```json\n{\"chapters\":[{\"title\":\"API\",\"intent\":\"Types\",\"item_ids\":[2,2]},{\"title\":\"Dup\",\"intent\":\"Extra\",\"item_ids\":[2,1]}],\"risk_flags\":[{\"item_id\":2,\"severity\":\"high\",\"reason\":\"breaking field\"}]}\n```"}"#;
-        let inner = extract_structured_json(raw).unwrap();
-        let enriched = parse_enrichment_json("agy", &inner, 5).unwrap();
-        assert_eq!(enriched.chapters.len(), 2);
-        assert_eq!(enriched.chapters[0].item_ids, vec![2]);
-        assert_eq!(enriched.chapters[1].item_ids, vec![1]);
-        assert_eq!(enriched.risk_flags.len(), 1);
+    fn unwraps_fenced_result_string() {
+        let raw = r#"{"result":"Here is {note}:\n```json\n{\"concepts\":[{\"title\":\"API\",\"intent\":\"Types\",\"stories\":[2,2]},{\"title\":\"Dup\",\"intent\":\"Extra\",\"stories\":[2,1]}],\"risk_flags\":[{\"item_id\":2,\"severity\":\"high\",\"reason\":\"breaking field\"}]}\n```"}"#;
+        let json = extract_structured_json(raw).unwrap();
+        let enriched: Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(enriched["concepts"].as_array().unwrap().len(), 2);
+        assert_eq!(enriched["concepts"][0]["stories"], serde_json::json!([2, 2]));
+        assert_eq!(enriched["concepts"][1]["stories"], serde_json::json!([2, 1]));
+        assert_eq!(enriched["risk_flags"][0]["item_id"], 2);
     }
 
     #[test]
