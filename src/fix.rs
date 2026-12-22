@@ -20,6 +20,7 @@ use crate::git::head_is_checked_out;
 use crate::model::DiffTarget;
 
 const CHECK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+const FORMAT_TIMEOUT: Duration = Duration::from_secs(60);
 /// Enough to hold the last errors without flooding the panel or a prompt.
 const OUTPUT_LINES: usize = 120;
 
@@ -259,6 +260,69 @@ pub fn files_in(patch: &str) -> Vec<String> {
     files
 }
 
+/// Formats the Rust files a fix touches, as the AI has no shell to do it. Files that weren't formatted
+/// before keep their layout, so the diff stays about the fix. Returns what the reviewer should know.
+pub fn format(repo: &Path, copy: &Copy, base: &str) -> Result<String> {
+    let patch = patch(repo, base, &copy.tree()?)?;
+    let (mut left, mut failed) = (Vec::new(), Vec::new());
+    for name in files_in(&patch).into_iter().filter(|f| f.ends_with(".rs")) {
+        let path = copy.code.join(&name);
+        // A link could lead out of the copy
+        if !fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()) {
+            continue;
+        }
+        let code = fs::read_to_string(&path)?;
+        let formatted = match rustfmt(repo, &copy.code, &name, &code) {
+            Ok(formatted) => formatted,
+            Err(e) => {
+                failed.push(format!("{name} ({e:#})"));
+                continue;
+            }
+        };
+        if formatted == code {
+            continue;
+        }
+        let before = Command::new("git")
+            .current_dir(repo)
+            .args(["cat-file", "blob", &format!("{base}:{name}")])
+            .output()?;
+        if before.status.success() {
+            let before = String::from_utf8_lossy(&before.stdout);
+            if !rustfmt(repo, &copy.code, &name, &before).is_ok_and(|f| f == before) {
+                left.push(name);
+                continue;
+            }
+        }
+        fs::write(&path, formatted)?;
+    }
+    let mut notes = Vec::new();
+    if !left.is_empty() {
+        notes.push(format!("Not formatted, as they weren't before the fix: {}.", left.join(", ")));
+    }
+    if !failed.is_empty() {
+        notes.push(format!("rustfmt failed on {}.", failed.join(", ")));
+    }
+    Ok(notes.join("\n"))
+}
+
+/// Goes through stdin, since rustfmt follows `mod` lines and rewrites files wherever they point. It
+/// runs in the reviewer's checkout, so the reviewed code can't pick the toolchain.
+fn rustfmt(repo: &Path, root: &Path, file: &str, code: &str) -> Result<String> {
+    let mut cmd = Command::new("rustfmt");
+    cmd.current_dir(repo).args(["--emit", "stdout", "--edition", &edition_of(root, file)]);
+    let config = root.join(file).ancestors().skip(1).take_while(|d| d.starts_with(root)).find_map(
+        |dir| ["rustfmt.toml", ".rustfmt.toml"].map(|n| dir.join(n)).into_iter().find(|p| p.is_file()),
+    );
+    if let Some(config) = config {
+        cmd.arg("--config-path").arg(config);
+    }
+    let out = capture(cmd, "rustfmt", Some(code), FORMAT_TIMEOUT)?;
+    if !out.status.success() {
+        bail!("{}", out.stderr.lines().next().unwrap_or("no reason given"));
+    }
+    Ok(out.stdout)
+}
+
 /// Compiles everything and runs the tests of the crates a fix touches, in a copy of the fixed code.
 pub fn check(repo: &Path, name: &str, fix: &Fix) -> Result<Checks> {
     // The same path every time lets cargo reuse what it built there
@@ -396,21 +460,46 @@ fn tail(text: &str) -> String {
 
 /// The cargo package a file belongs to.
 fn package_of(code: &Path, file: &str) -> Option<String> {
+    manifest_of(code, file).map(|(_, name)| name)
+}
+
+/// The manifest of the package a file belongs to, and the package's name.
+fn manifest_of(code: &Path, file: &str) -> Option<(String, String)> {
     let mut dir = code.join(file);
     while dir.pop() && dir.starts_with(code) {
-        let Ok(manifest) = fs::read_to_string(dir.join("Cargo.toml")) else {
-            continue;
-        };
-        let mut in_package = false;
-        for line in manifest.lines().map(str::trim) {
-            if line.starts_with('[') {
-                in_package = line == "[package]";
-            } else if in_package
-                && let Some((key, value)) = line.split_once('=')
-                && key.trim() == "name"
-            {
-                return Some(value.trim().trim_matches('"').to_string());
-            }
+        if let Ok(manifest) = fs::read_to_string(dir.join("Cargo.toml"))
+            && let Some(name) = manifest_value(&manifest, "[package]", "name")
+        {
+            return Some((manifest, name));
+        }
+    }
+    None
+}
+
+/// The edition cargo would format a file with.
+fn edition_of(code: &Path, file: &str) -> String {
+    let own = manifest_of(code, file).and_then(|(manifest, _)| {
+        let inherits = manifest_value(&manifest, "[package]", "edition.workspace").is_some();
+        manifest_value(&manifest, "[package]", "edition").filter(|e| !inherits && !e.starts_with('{'))
+    });
+    let shared = || {
+        let root = fs::read_to_string(code.join("Cargo.toml")).ok()?;
+        manifest_value(&root, "[workspace.package]", "edition")
+    };
+    own.or_else(shared).unwrap_or_else(|| "2024".into())
+}
+
+fn manifest_value(manifest: &str, section: &str, key: &str) -> Option<String> {
+    let mut inside = false;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            inside = line == section;
+        } else if inside
+            && let Some((k, value)) = line.split_once('=')
+            && k.trim() == key
+        {
+            let value = value.split('#').next().unwrap_or_default();
+            return Some(value.trim().trim_matches('"').to_string());
         }
     }
     None
@@ -455,6 +544,37 @@ mod tests {
         let output = "failures:\n\n---- a::b stdout ----\n\nthread 'a::b' panicked at x:\n    left: 1\n\n\nfailures:\n    a::b\n    c\n\ntest result: FAILED. 1 passed";
         assert_eq!(failed_tests(output), ["a::b", "c"]);
         assert!(failed_tests("error[E0308]: mismatched types\n    --> src/a.rs").is_empty());
+    }
+
+    #[test]
+    fn only_files_that_were_formatted_get_formatted() {
+        let repo = env::temp_dir().join(format!("review-mapper-fmt-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&repo);
+        fs::create_dir_all(repo.join("src")).unwrap();
+        git(&repo, &["init", "-q"]).unwrap();
+        let manifest = "[package]\nname = \"a\"\nedition = { workspace = true }\n\n[workspace.package]\nedition = \"2021\" # old\n";
+        fs::write(repo.join("Cargo.toml"), manifest).unwrap();
+        fs::write(repo.join("rustfmt.toml"), "tab_spaces = 2\n").unwrap();
+        fs::write(repo.join("src/tidy.rs"), "mod messy;\nfn a() {\n  b();\n}\n").unwrap();
+        fs::write(repo.join("src/messy.rs"), "fn   a(){}\n").unwrap();
+        fs::write(repo.join("src/other.rs"), "fn   a(){}\n").unwrap();
+        git(&repo, &["add", "."]).unwrap();
+        let base = git(&repo, &["write-tree"]).unwrap();
+
+        let copy = Copy::of(&repo, &base).unwrap();
+        assert_eq!(edition_of(&copy.code, "src/tidy.rs"), "2021");
+        let put = |name: &str, code: &str| fs::write(copy.code.join(name), code).unwrap();
+        let read = |name: &str| fs::read_to_string(copy.code.join(name)).unwrap();
+        put("src/tidy.rs", "mod messy;\nfn a() {\n      c( );\n}\n");
+        put("src/messy.rs", "fn   b(){}\n");
+        put("src/new.rs", "fn   n(){ x() }\n");
+        let note = format(&repo, &copy, &base).unwrap();
+        assert_eq!(read("src/tidy.rs"), "mod messy;\nfn a() {\n  c();\n}\n");
+        assert_eq!(read("src/new.rs"), "fn n() {\n  x()\n}\n");
+        assert_eq!(read("src/messy.rs"), "fn   b(){}\n");
+        assert_eq!(read("src/other.rs"), "fn   a(){}\n");
+        assert!(note.contains("src/messy.rs") && !note.contains("tidy"), "{note}");
+        fs::remove_dir_all(&repo).unwrap();
     }
 
     #[test]

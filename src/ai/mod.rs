@@ -244,11 +244,15 @@ fn make_fix(
         }
     };
     let copy = fix::Copy::of(&target.repo_root, &start)?;
-    let summary = backend.edit(prompt, &copy.code)?;
-    let tree = copy.tree()?;
-    if tree == start {
+    let mut summary = backend.edit(prompt, &copy.code)?;
+    if copy.tree()? == start {
         bail!("nothing was changed. {summary}");
     }
+    let note = fix::format(&target.repo_root, &copy, &base)?;
+    if !note.is_empty() {
+        summary = format!("{}\n\n{note}", summary.trim_end());
+    }
+    let tree = copy.tree()?;
     Ok(Fix {
         patch: fix::patch(&target.repo_root, &base, &tree)?,
         base,

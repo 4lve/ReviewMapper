@@ -82,7 +82,10 @@ Otherwise it becomes a commit on a `review-fixes/…` branch. Nothing is ever pu
 
 The AI has no shell, neither when reviewing nor when fixing. `T` is what compiles and runs code, with
 the repository's `target` directory (cargo only). Tests that fail are run again alone and on the code
-before the fix, so you see which ones the fix broke.
+before the fix, so you see which ones the fix broke. It doesn't run clippy.
+
+Rust files a fix touches are formatted with `rustfmt` and the repository's settings, before you see the
+diff. Files that weren't formatted to begin with are left as they are.
 
 Kept patterns are in `.git/review-mapper/patterns.md`. Later reviews and fixes in this repository go by
 them. Copy the ones that prove themselves into `CLAUDE.md` or `AGENTS.md`, so agents writing the code
