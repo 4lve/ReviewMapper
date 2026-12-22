@@ -1,3 +1,4 @@
+pub mod chrome;
 pub mod doc;
 pub mod highlight;
 pub mod markdown;
@@ -12,7 +13,7 @@ use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -33,7 +34,8 @@ use crate::git::{head_is_checked_out, reviewed_checkout};
 use crate::model::{DiffTarget, ReviewMap};
 use crate::state_store::save_cached_concepts;
 use crate::tui::state::{
-    AppState, CodeViewTarget, FocusPane, GroupMode, LinkChoice, MapRow, ModalState, QaEntry,
+    AiRun, AppState, CodeViewTarget, FocusPane, GroupMode, LinkChoice, MapRow, ModalState, QaEntry,
+    ViewOption,
 };
 
 enum ExternalAction {
@@ -123,13 +125,16 @@ fn run_event_loop(
     app: &mut AppState,
     bridge: &AsyncBridge,
 ) -> Result<Option<String>> {
+    let mut last_draw = Instant::now();
     while !app.should_quit {
-        if drain_worker_events(app, bridge) {
+        let tick = app.is_waiting() && last_draw.elapsed() >= Duration::from_secs(1);
+        if drain_worker_events(app, bridge) || tick {
             app.dirty = true;
         }
         if app.dirty {
             terminal.draw(|f| ui::render(f, app))?;
             app.dirty = false;
+            last_draw = Instant::now();
         }
 
         if event::poll(Duration::from_millis(80))? {
@@ -321,33 +326,21 @@ fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) -> bool {
         changed = true;
         match ev {
             WorkerEvent::ClusterDone(Ok(enrichment)) => {
-                let chap_count = enrichment.concepts.len();
-                let risk_count: usize = enrichment.risk_flags.values().map(Vec::len).sum();
                 save_cached_concepts(&app.map, &enrichment);
-                app.ai = Some(enrichment);
-                app.ai_clustering = false;
-                app.concepts_enabled = true;
-                app.concept_focus = None;
-                // Do NOT yank the user out of their current view mode mid-review!
-                app.ai_status_msg = Some(format!(
-                    "AI split into {chap_count} concepts, {risk_count} risk flags (cached) — press [3] for Concepts"
+                let concepts = chrome::count(enrichment.concepts.len(), "concept");
+                let flags: usize = enrichment.risk_flags.values().map(Vec::len).sum();
+                let defects = chrome::count(flags, "possible defect");
+                let elsewhere = app.group_mode != GroupMode::Concepts;
+                let where_to = if elsewhere { ", 3 shows them" } else { "" };
+                app.status_toast = Some(format!(
+                    "{} found {concepts} and {defects}{where_to}",
+                    enrichment.backend
                 ));
-                if app.group_mode == GroupMode::Concepts {
-                    app.rebuild_rows();
-                    // Land on Concept #1 header so the Concept Overview shows right away!
-                    if !app.rows.is_empty() {
-                        app.selected_row = 0;
-                        *app.map_list_state.offset_mut() = 0;
-                        app.map_list_state.select(Some(0));
-                        app.move_selection(0);
-                    }
-                }
+                app.ai_answered(enrichment);
             }
             WorkerEvent::ClusterDone(Err(err)) => {
-                app.ai_clustering = false;
-                let msg = format!("AI cluster failed: {err}");
-                app.ai_status_msg = Some(msg.clone());
-                app.status_toast = Some(msg);
+                app.status_toast = Some(format!("{} failed: {err}", app.ai_backend_name));
+                app.ai_run = AiRun::Failed(err);
             }
             WorkerEvent::QaDone { qa_index, result } => {
                 if let Some(entry) = app.qa_history.get_mut(qa_index) {
@@ -401,9 +394,7 @@ fn handle_key(
     key: KeyEvent,
 ) -> Option<ExternalAction> {
     app.status_toast = None;
-    if !app.ai_clustering {
-        app.ai_status_msg = None;
-    }
+    let confirmed = std::mem::take(&mut app.confirm_rerun);
 
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.should_quit = true;
@@ -432,6 +423,10 @@ fn handle_key(
                 _ => {}
             }
             return None;
+        }
+        ModalState::Options { selected } => {
+            let selected = *selected;
+            return handle_options_key(app, bridge, key, selected);
         }
         ModalState::Links { .. } => {
             handle_links_modal_key(app, key);
@@ -563,33 +558,16 @@ fn handle_key(
     match key.code {
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::F(1) => app.modal = ModalState::Help { scroll: 0 },
-        KeyCode::Esc => {
-            // Clear active search, concept focus, subgraph focus, zoom, or AI drawer cleanly
-            if !app.search_query.is_empty() {
-                app.search_query.clear();
-                app.rebuild_rows();
-                app.status_toast = Some("Cleared search filter".into());
-            } else if app.concept_focus.is_some() {
-                app.concept_focus = None;
-                app.rebuild_rows();
-                app.status_toast = Some("Exited concept focus mode".into());
-            } else if app.subgraph_focus.is_some() {
-                app.subgraph_focus = None;
-                app.rebuild_rows();
-                app.status_toast = Some("Exited subgraph focus mode".into());
-            } else if app.zoom_ai_drawer {
-                app.zoom_ai_drawer = false;
-            } else if app.zoom_code {
-                app.zoom_code = false;
-                app.focus = app.pre_zoom_focus;
-            } else if app.ai_drawer_open {
-                app.ai_drawer_open = false;
-                app.ai_input_active = false;
-                app.zoom_ai_drawer = false;
-                if app.focus == FocusPane::AiDrawer {
-                    app.focus = FocusPane::Map;
-                }
-            }
+        KeyCode::Char('v') => {
+            let tab = |o: &ViewOption| *o == ViewOption::Tab(app.group_mode);
+            let selected = ViewOption::ALL.iter().position(tab).unwrap_or(0);
+            app.modal = ModalState::Options { selected };
+        }
+        KeyCode::Esc => app.escape(),
+        KeyCode::Enter | KeyCode::Char(' ')
+            if app.concepts_pending() && app.focus != FocusPane::AiDrawer =>
+        {
+            start_ai_run(app, bridge);
         }
         KeyCode::Tab => {
             if app.zoom_ai_drawer {
@@ -623,7 +601,8 @@ fn handle_key(
         KeyCode::Char('3') => {
             app.group_mode = GroupMode::Concepts;
             app.rebuild_rows();
-            if app.concepts_enabled && app.ai.is_some() && !app.rows.is_empty() {
+            if app.ai.is_some() && !app.rows.is_empty() {
+                app.leave_code();
                 // Start cleanly on Concept #1 header so its Concept Overview appears
                 if app.selected_concept_header().is_none()
                     && matches!(app.rows.first(), Some(MapRow::GroupHeader { concept_index: Some(_), .. }))
@@ -642,9 +621,6 @@ fn handle_key(
         KeyCode::Char('5') => {
             app.group_mode = GroupMode::Files;
             app.rebuild_rows();
-        }
-        KeyCode::Char('a') if app.group_mode == GroupMode::Concepts => {
-            toggle_or_start_concepts(app, bridge);
         }
         KeyCode::Char('n') => {
             app.hide_noise = !app.hide_noise;
@@ -767,7 +743,21 @@ fn handle_key(
             return prepare_interactive_ai_action(app, None);
         }
         KeyCode::Char('C') => {
-            start_ai_concept_clustering(app, bridge);
+            // Show where the answer goes, and don't throw one away on a stray key
+            app.group_mode = GroupMode::Concepts;
+            app.rebuild_rows();
+            if app.ai.is_none() || confirmed {
+                start_ai_run(app, bridge);
+            } else if !app.is_waiting() {
+                app.leave_code();
+                app.select_row(0);
+                app.confirm_rerun = true;
+                app.status_toast = Some(format!(
+                    "{} already answered. C again asks {} anew and replaces this.",
+                    app.ai.as_ref().map_or("The AI", |ai| ai.backend.as_str()),
+                    app.ai_backend_name
+                ));
+            }
         }
         KeyCode::Char('?') => {
             if app.ai_drawer_open {
@@ -820,13 +810,7 @@ fn handle_key(
         },
         KeyCode::Char(' ') => {
             if app.focus == FocusPane::Map {
-                if app.group_mode == GroupMode::Concepts
-                    && (!app.concepts_enabled || app.ai.is_none())
-                {
-                    toggle_or_start_concepts(app, bridge);
-                } else {
-                    app.toggle_selected_group();
-                }
+                app.toggle_selected_group();
             } else if app.focus == FocusPane::AiDrawer && app.ai_drawer_open {
                 app.scroll_ai_drawer(12);
             } else {
@@ -835,11 +819,7 @@ fn handle_key(
         }
         KeyCode::Enter => match app.focus {
             FocusPane::Map => {
-                if app.group_mode == GroupMode::Concepts
-                    && (!app.concepts_enabled || app.ai.is_none())
-                {
-                    toggle_or_start_concepts(app, bridge);
-                } else if matches!(app.rows.get(app.selected_row), Some(MapRow::GroupHeader { .. }))
+                if matches!(app.rows.get(app.selected_row), Some(MapRow::GroupHeader { .. }))
                 {
                     app.toggle_selected_group();
                 } else {
@@ -1039,36 +1019,57 @@ fn handle_herdr_modal_key(app: &mut AppState, bridge: &AsyncBridge, key: KeyEven
     }
 }
 
-fn start_ai_concept_clustering(app: &mut AppState, bridge: &AsyncBridge) {
-    if app.ai_clustering {
-        return;
+/// The panel's keys are the normal shortcuts, so they do the same with and without it.
+fn handle_options_key(
+    app: &mut AppState,
+    bridge: &AsyncBridge,
+    key: KeyEvent,
+    selected: usize,
+) -> Option<ExternalAction> {
+    let last = ViewOption::ALL.len() - 1;
+    let shortcut = match key.code {
+        KeyCode::Esc | KeyCode::Char('q' | 'v') => {
+            app.modal = ModalState::None;
+            return None;
+        }
+        KeyCode::Char('j') | KeyCode::Down => {
+            let selected = (selected + 1).min(last);
+            app.modal = ModalState::Options { selected };
+            return None;
+        }
+        KeyCode::Char('k') | KeyCode::Up => {
+            let selected = selected.saturating_sub(1);
+            app.modal = ModalState::Options { selected };
+            return None;
+        }
+        KeyCode::Enter | KeyCode::Char(' ') => {
+            let option = ViewOption::ALL[selected];
+            if option.is_choice() && option.is_on(app) {
+                return None;
+            }
+            option.key()
+        }
+        KeyCode::Char(c) if ViewOption::ALL.iter().any(|o| o.key() == c) => c,
+        _ => return None,
+    };
+    app.modal = ModalState::None;
+    let press = KeyEvent::new(KeyCode::Char(shortcut), KeyModifiers::NONE);
+    let action = handle_key(app, bridge, press);
+    // Asking the AI is an action to watch, the rest are switches to flip more of
+    if shortcut != ViewOption::AskAi.key() {
+        let flipped = |o: &ViewOption| o.key() == shortcut && (!o.is_choice() || o.is_on(app));
+        let selected = ViewOption::ALL.iter().position(flipped).unwrap_or(selected);
+        app.modal = ModalState::Options { selected };
     }
-    app.concepts_enabled = true;
-    app.ai_clustering = true;
-    app.ai_status_msg = Some(format!(
-        "Splitting changes into ordered concepts with {} in background…",
-        app.ai_backend_name
-    ));
-    bridge.trigger_cluster(Arc::clone(&app.map));
+    action
 }
 
-fn toggle_or_start_concepts(app: &mut AppState, bridge: &AsyncBridge) {
-    if app.ai_clustering {
-        app.status_toast = Some("AI concept clustering is already running in background…".into());
+fn start_ai_run(app: &mut AppState, bridge: &AsyncBridge) {
+    if app.is_waiting() || app.ai_backend_name == "none" {
         return;
     }
-    if app.ai.is_none() {
-        start_ai_concept_clustering(app, bridge);
-        return;
-    }
-    app.concepts_enabled = !app.concepts_enabled;
-    if !app.concepts_enabled {
-        app.concept_focus = None;
-        app.status_toast = Some("AI Concepts paused (press [a] or [Enter] to re-enable)".into());
-    } else {
-        app.status_toast = Some("AI Concepts enabled (press [C] to re-cluster)".into());
-    }
-    app.rebuild_rows();
+    app.ai_run = AiRun::Running(Instant::now());
+    bridge.trigger_cluster(Arc::clone(&app.map));
 }
 
 /// Line numbers only fit the reviewed version, so another branch opens from an exported copy.

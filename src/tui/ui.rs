@@ -6,6 +6,9 @@ use ratatui::widgets::{
     Block, BorderType, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap,
 };
 
+use crate::tui::chrome::{
+    HEADER_HEIGHT, render_concepts_card, render_footer, render_header, render_options,
+};
 use crate::model::{ImpactCategory, ReviewItem, StoryKind, SymbolKind};
 use crate::tui::highlight::highlight_plain_code_line;
 use crate::tui::markdown::render_markdown;
@@ -14,7 +17,7 @@ use crate::tui::story::{
     severity_color,
 };
 use crate::tui::state::{
-    AppState, CodeViewTarget, FocusPane, GroupMode, LinkChoice, MapRow, ModalState,
+    AppState, CodeViewTarget, FocusPane, LinkChoice, MapRow, ModalState,
 };
 
 pub(super) const COLOR_ACCENT: Color = Color::Rgb(122, 182, 255);
@@ -33,7 +36,7 @@ pub fn render(f: &mut Frame, state: &mut AppState) {
     let outer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
+            Constraint::Length(HEADER_HEIGHT),
             Constraint::Min(8),
             Constraint::Length(1),
         ])
@@ -55,7 +58,9 @@ pub fn render(f: &mut Frame, state: &mut AppState) {
             outer[1]
         };
 
-        if state.zoom_code {
+        if state.concepts_pending() {
+            render_concepts_card(f, state, main_area);
+        } else if state.zoom_code {
             render_code_pane(f, state, main_area);
         } else {
             let panes = Layout::default()
@@ -76,8 +81,11 @@ pub fn render(f: &mut Frame, state: &mut AppState) {
         .current_item_id()
         .and_then(|id| state.map.item(id).map(|i| i.qualified_name.clone()))
         .unwrap_or_else(|| "selection".to_string());
+    if let ModalState::Options { selected } = state.modal {
+        render_options(f, state, selected);
+    }
     match &mut state.modal {
-        ModalState::None => {}
+        ModalState::None | ModalState::Options { .. } => {}
         ModalState::Help { scroll } => render_help_modal(f, scroll),
         ModalState::Links {
             choices,
@@ -122,185 +130,6 @@ pub fn render(f: &mut Frame, state: &mut AppState) {
     }
 }
 
-fn render_header(f: &mut Frame, state: &AppState, area: Rect) {
-    let ai_badge = if state.ai_clustering {
-        Span::styled(
-            format!(" AI({}): clustering… ", state.ai_backend_name),
-            Style::default().fg(Color::Black).bg(COLOR_YELLOW),
-        )
-    } else if let Some(ai) = &state.ai {
-        Span::styled(
-            format!(" AI: concepts by {} ", ai.backend),
-            Style::default().fg(Color::Black).bg(COLOR_GREEN),
-        )
-    } else {
-        Span::styled(
-            format!("AI: {}", state.ai_backend_name),
-            Style::default().fg(COLOR_MUTED),
-        )
-    };
-
-    let total = state.map.items.len();
-    let progress = if state.key_only {
-        let key = state.key_set();
-        let done = key.iter().filter(|id| state.reviewed.contains(id)).count();
-        format!("{done}/{} key changes reviewed", key.len())
-    } else {
-        format!("{}/{total} reviewed", state.reviewed.len())
-    };
-
-    let stack_hint = match &state.map.target.other_base {
-        Some(o) if o.included => Span::styled(
-            format!("includes {}, [b] leaves it out  │  ", o.branch),
-            Style::default().fg(COLOR_YELLOW),
-        ),
-        Some(o) => Span::styled(
-            format!("[b] compare with {}  │  ", o.branch),
-            Style::default().fg(COLOR_MUTED),
-        ),
-        None => Span::raw(""),
-    };
-    let line1 = Line::from(vec![
-        Span::styled(
-            " REVIEW-MAPPER ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_ACCENT)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw(" "),
-        Span::styled(
-            truncate_str(&state.map.target.title, 70),
-            Style::default()
-                .fg(Color::White)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            format!("+{}", state.map.stats.git_additions),
-            Style::default().fg(COLOR_GREEN),
-        ),
-        Span::raw("/"),
-        Span::styled(
-            format!("-{}", state.map.stats.git_deletions),
-            Style::default().fg(COLOR_RED),
-        ),
-        Span::styled(
-            format!("  │  {progress}  │  "),
-            Style::default().fg(COLOR_MUTED),
-        ),
-        stack_hint,
-        ai_badge,
-    ]);
-
-    let mut tab_spans: Vec<Span> = Vec::new();
-    for mode in GroupMode::all() {
-        let active = state.group_mode == mode;
-        let (text, style) = if active {
-            (
-                format!("[{}]", mode.label()),
-                Style::default()
-                    .fg(Color::Black)
-                    .bg(COLOR_CYAN)
-                    .add_modifier(Modifier::BOLD),
-            )
-        } else {
-            (format!(" {} ", mode.label()), Style::default().fg(COLOR_MUTED))
-        };
-        tab_spans.push(Span::styled(text, style));
-        tab_spans.push(Span::raw(" "));
-    }
-
-    tab_spans.push(Span::styled("│ ", Style::default().fg(COLOR_BORDER_DIM)));
-    tab_spans.push(filter_chip("[n]Noise", !state.hide_noise, COLOR_ACCENT));
-    tab_spans.push(Span::raw(" "));
-    tab_spans.push(filter_chip("[t]Tests", !state.hide_tests, COLOR_ACCENT));
-    tab_spans.push(Span::raw(" "));
-    tab_spans.push(filter_chip("[u]Unrev", state.unreviewed_only, COLOR_GREEN));
-    tab_spans.push(Span::raw(" "));
-    tab_spans.push(filter_chip(
-        &format!("[!]Hazards({})", state.map.stats.hazard_items),
-        state.hazards_only,
-        COLOR_ORANGE,
-    ));
-
-    tab_spans.push(Span::raw(" "));
-    tab_spans.push(filter_chip("[s]Key only", state.key_only, COLOR_YELLOW));
-
-    if let Some(ci) = state.concept_focus {
-        let total = state.ai.as_ref().map(|a| a.concepts.len()).unwrap_or(0);
-        tab_spans.push(Span::raw(" "));
-        tab_spans.push(Span::styled(
-            format!(" [f]CONCEPT {}/{total} ", ci + 1),
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_PURPLE)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    if state.subgraph_focus.is_some() {
-        tab_spans.push(Span::raw(" "));
-        tab_spans.push(Span::styled(
-            " [f]SUBGRAPH ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_PURPLE)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    if state.zoom_ai_drawer && state.ai_drawer_open {
-        tab_spans.push(Span::raw(" "));
-        tab_spans.push(Span::styled(
-            " [Z]AI-FULL ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_PURPLE)
-                .add_modifier(Modifier::BOLD),
-        ));
-    } else if state.zoom_code {
-        tab_spans.push(Span::raw(" "));
-        tab_spans.push(Span::styled(
-            " [z]ZOOM ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_YELLOW)
-                .add_modifier(Modifier::BOLD),
-        ));
-    }
-
-    if state.search_active || !state.search_query.is_empty() {
-        tab_spans.push(Span::styled(" │ ", Style::default().fg(COLOR_BORDER_DIM)));
-        let style = if state.search_active {
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_YELLOW)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(COLOR_YELLOW)
-        };
-        tab_spans.push(Span::styled(format!(" /{} ", state.search_query), style));
-    }
-
-    let block = Block::default()
-        .borders(Borders::BOTTOM)
-        .border_style(Style::default().fg(COLOR_BORDER_DIM));
-    let header = Paragraph::new(vec![line1, Line::from(tab_spans)]).block(block);
-    f.render_widget(header, area);
-}
-
-fn filter_chip(label: &str, active: bool, active_color: Color) -> Span<'static> {
-    if active {
-        Span::styled(
-            format!("●{label}"),
-            Style::default().fg(active_color).add_modifier(Modifier::BOLD),
-        )
-    } else {
-        Span::styled(format!("○{label}"), Style::default().fg(COLOR_BORDER_DIM))
-    }
-}
-
 fn render_map_pane(f: &mut Frame, state: &mut AppState, area: Rect) {
     let focused = state.focus == FocusPane::Map;
     let border_color = if focused {
@@ -314,19 +143,8 @@ fn render_map_pane(f: &mut Frame, state: &mut AppState, area: Rect) {
         BorderType::Plain
     };
     let focus_dot = if focused { "● " } else { "" };
-    let title = if state.group_mode == GroupMode::Concepts {
-        if state.concepts_enabled {
-            if let Some(ai) = &state.ai {
-                format!(" {focus_dot}Concepts ({})  [a]off [C]re-run ", ai.concepts.len())
-            } else {
-                format!(" {focus_dot}Concepts ")
-            }
-        } else {
-            format!(" {focus_dot}Concepts (OFF) ")
-        }
-    } else {
-        format!(" {focus_dot}{} ", &state.group_mode.label()[2..])
-    };
+    let mode = state.group_mode;
+    let title = format!(" {focus_dot}{}, {} ", mode.name(), mode.order());
 
     let outer = Block::default()
         .title(title)
@@ -336,21 +154,16 @@ fn render_map_pane(f: &mut Frame, state: &mut AppState, area: Rect) {
     let inner = outer.inner(area);
     f.render_widget(outer, area);
 
-    // Dedicated activation / loading / paused state inside `3:Concepts`
-    if state.group_mode == GroupMode::Concepts && (!state.concepts_enabled || state.ai.is_none()) {
-        render_concepts_prompt_card(f, state, inner);
-        return;
-    }
-
     let list_items = map_rows(state, inner.width as usize);
 
+    let highlight = if focused {
+        Style::default().bg(COLOR_SELECTED).add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().add_modifier(Modifier::BOLD)
+    };
     let list = List::new(list_items)
         .highlight_symbol("▸ ")
-        .highlight_style(
-            Style::default()
-                .bg(COLOR_SELECTED)
-                .add_modifier(Modifier::BOLD),
-        );
+        .highlight_style(highlight);
 
     // Uses persisted `state.map_list_state` so scroll position is preserved across frames!
     f.render_stateful_widget(list, inner, &mut state.map_list_state);
@@ -469,7 +282,7 @@ fn map_rows(state: &AppState, width: usize) -> Vec<ListItem<'static>> {
 }
 
 /// Shortens the last span that overflows, ending it with `…`.
-fn fit(spans: &mut Vec<Span<'static>>, room: usize) {
+pub(super) fn fit(spans: &mut Vec<Span<'static>>, room: usize) {
     let mut used = 0;
     for i in 0..spans.len() {
         let w = spans[i].width();
@@ -501,12 +314,16 @@ fn render_code_pane(f: &mut Frame, state: &mut AppState, area: Rect) {
     };
 
     let Some(view) = &state.code_view else {
-        let text = if state.rows.is_empty() && !state.search_query.is_empty() {
-            format!("Nothing matches /{}. Esc clears the search.", state.search_query)
-        } else if state.rows.is_empty() {
-            "Nothing to show with the current filters.".to_string()
+        let text = if state.rows.is_empty() {
+            let filters: Vec<String> =
+                state.active_filters().into_iter().map(|(_, what)| what).collect();
+            let shown = if state.key_only { "No key changes left" } else { "Nothing left" };
+            match filters.as_slice() {
+                [] => "Nothing to show.".to_string(),
+                list => format!("{shown} with: {}. Esc clears.", list.join(", ")),
+            }
         } else {
-            "Select an item on the left to inspect its diff.".to_string()
+            "Select a change on the left to read it.".to_string()
         };
         let empty = Paragraph::new(text)
             .style(Style::default().fg(COLOR_MUTED))
@@ -543,47 +360,6 @@ fn render_code_pane(f: &mut Frame, state: &mut AppState, area: Rect) {
             focused,
         ),
     }
-}
-
-fn render_concepts_prompt_card(f: &mut Frame, state: &AppState, area: Rect) {
-    let backend = &state.ai_backend_name;
-    let (heading, text) = if state.ai_clustering {
-        (
-            format!("{backend} is grouping the stories…"),
-            "This takes up to a minute or two on large changes. Keep reading in [1] Flow; \
-             you'll get a message when it's done.",
-        )
-    } else if let Some(ai) = &state.ai {
-        (
-            format!("{} concepts ready", ai.concepts.len()),
-            "Enter shows them. C asks the AI again.",
-        )
-    } else if backend == "none" {
-        (
-            "No AI available".to_string(),
-            "Concepts need the claude or agy CLI. [1] Flow has the same code in call order \
-             without it.",
-        )
-    } else {
-        (
-            format!("Enter: group the stories with {backend}"),
-            "Sorts the stories into a few named concepts, in the order to read them, and marks \
-             possible defects under the line they're about. The code itself stays in call order. \
-             Cached until the change does.",
-        )
-    };
-    let lines = vec![
-        Line::from(""),
-        Line::from(Span::styled(
-            heading,
-            Style::default()
-                .fg(COLOR_PURPLE)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from(""),
-        Line::from(text),
-    ];
-    f.render_widget(Paragraph::new(lines).wrap(Wrap { trim: true }), area);
 }
 
 fn render_concept_overview_pane(
@@ -759,7 +535,7 @@ fn render_external_caller_pane(
 
     let outer = Block::default()
         .title(format!(
-            " {focus_dot}Unchanged Blast-Radius Caller: {file_path}:{focus_line} "
+            " {focus_dot}Unchanged code: {file_path}:{focus_line} "
         ))
         .borders(Borders::ALL)
         .border_type(border_type)
@@ -772,25 +548,11 @@ fn render_external_caller_pane(
         .constraints([Constraint::Length(2), Constraint::Min(3)])
         .split(inner);
 
-    let rev_label = state
-        .map
-        .target
-        .head_ref
-        .as_deref()
-        .unwrap_or("worktree");
     let banner = Paragraph::new(Line::from(vec![
+        Span::raw(" This change doesn't touch this code, but it uses "),
         Span::styled(
-            " BLAST RADIUS (UNCHANGED FILE) ",
-            Style::default()
-                .fg(Color::Black)
-                .bg(COLOR_YELLOW)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(
-                "  @{rev_label} references `{origin_name}`  │  [ or Backspace to return"
-            ),
-            Style::default().fg(Color::White),
+            origin_name.to_string(),
+            Style::default().fg(COLOR_YELLOW).add_modifier(Modifier::BOLD),
         ),
     ]))
     .block(
@@ -894,18 +656,9 @@ fn render_ai_drawer(f: &mut Frame, state: &mut AppState, area: Rect) {
     } else {
         String::new()
     };
-    let full_tag = if state.zoom_ai_drawer { " [FULL]" } else { "" };
-    let hint = if state.ai_input_active {
-        "[↑/↓ PgUp/Dn] scroll  [F2] full  [F3] interactive  [Esc] nav"
-    } else if state.focus == FocusPane::AiDrawer {
-        "[j/k Ctrl+u/d] scroll  [z] full  [A] interactive  [i] ask"
-    } else {
-        "[Tab] focus  [Z] full  [A] interactive  [?] close"
-    };
-
     let block = Block::default()
         .title(format!(
-            " {focus_dot}AI Context Drawer ({}) — `{focused_sym}`{full_tag}{scroll_tag}  {hint} ",
+            " {focus_dot}Ask {} about {focused_sym}{scroll_tag} ",
             state.ai_backend_name
         ))
         .borders(Borders::ALL)
@@ -945,30 +698,6 @@ fn render_ai_drawer(f: &mut Frame, state: &mut AppState, area: Rect) {
             .border_style(Style::default().fg(COLOR_BORDER_DIM)),
     );
     f.render_widget(input_widget, chunks[1]);
-}
-
-fn render_footer(f: &mut Frame, state: &AppState, area: Rect) {
-    let text = if let Some(toast) = &state.status_toast {
-        Span::styled(format!(" {toast}"), Style::default().fg(COLOR_YELLOW))
-    } else if let Some(msg) = &state.ai_status_msg {
-        Span::styled(format!(" {msg}"), Style::default().fg(COLOR_CYAN))
-    } else {
-        Span::styled(
-            match state.focus {
-                FocusPane::Map => {
-                    " j/k move  Enter read code  {} story  c fold all  R done+next  / search  g links  z zoom  F1 all keys  q quit"
-                }
-                FocusPane::Code => {
-                    " j/k line  J/K step  Enter definition/fold  e full context  [ back  R done+next  o editor  z zoom  Tab outline  F1 all keys"
-                }
-                FocusPane::AiDrawer => {
-                    " i type  j/k scroll  Z fullscreen  A open in terminal  Esc close  F1 all keys"
-                }
-            },
-            Style::default().fg(COLOR_MUTED),
-        )
-    };
-    f.render_widget(Paragraph::new(Line::from(text)), area);
 }
 
 fn render_links_modal(
@@ -1143,6 +872,12 @@ fn render_help_modal(f: &mut Frame, scroll: &mut usize) {
     f.render_widget(Clear, area);
 
     let help_lines = vec![
+        help_heading("Finding your way"),
+        Line::from("  v                   Every view state in one panel, and how to switch it"),
+        Line::from("  Esc                 Undo one thing; the footer says which"),
+        Line::from("  top rows            View and AI status, then what is shown or filtered out"),
+        Line::from("  footer              The pane your keys go to, and what they do there"),
+        Line::from(""),
         help_heading("Reading"),
         Line::from("  1                   Flow: stories in call order, entry point first"),
         Line::from("  2 / 3 / 4 / 5       Impact / AI Concepts / Crate / Files"),
@@ -1161,8 +896,8 @@ fn render_help_modal(f: &mut Frame, scroll: &mut usize) {
         Line::from("  g                   Callers, callees, tests and unchanged uses"),
         Line::from("  [ or Backspace / ]  Back / forward after a jump"),
         Line::from("  o                   Open this line in $EDITOR"),
-        Line::from("  e / w / h l         Full context / wrap / pan"),
-        Line::from("  z                   Zoom the code pane"),
+        Line::from("  e / w / h l         Whole functions / wrap / pan"),
+        Line::from("  z                   Full width, without the outline"),
         Line::from("  underlined ↓ ↑ →    Changed code: below, above, or in another story"),
         Line::from(""),
         help_heading("Reviewing"),
@@ -1180,11 +915,11 @@ fn render_help_modal(f: &mut Frame, scroll: &mut usize) {
                 .fg(COLOR_PURPLE)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from("  C                   Group stories into concepts, flag possible defects"),
+        Line::from("  C                   Open AI Concepts and ask the AI; twice to ask again"),
         Line::from("  ?                   Ask about the line under the cursor"),
         Line::from("  A / F3              Continue in the agy / claude terminal app"),
-        Line::from("  Z / F2 (or z in AI) Fullscreen AI drawer (Esc/z exits)"),
-        Line::from("  ↑/↓ Ctrl+u/d PgUp/Dn Scroll AI drawer, also while typing"),
+        Line::from("  Z / F2 (or z in AI) Answers in full screen"),
+        Line::from("  ↑/↓ Ctrl+u/d PgUp/Dn Scroll the answers, also while typing"),
         Line::from("  H                   Send symbol anchor + note to live `hc` terminal"),
         Line::from("  q / Ctrl+c          Quit (reviewed state persists automatically)"),
     ];
@@ -1286,6 +1021,7 @@ fn count_wrapped_lines(lines: &[Line<'_>], width: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::state::GroupMode;
     use crate::analyze::{AnalyzeOptions, analyze_diff};
     use crate::model::{DiffTarget, FileStatus, RawFileDiff, RawHunk};
     use ratatui::Terminal;
@@ -1343,7 +1079,6 @@ mod tests {
 
         // Exercise dedicated `3:Concepts` tab both OFF and ON with Concept Overview + Focus
         app.group_mode = GroupMode::Concepts;
-        app.concepts_enabled = false;
         app.rebuild_rows();
         terminal.draw(|f| render(f, &mut app)).unwrap();
 
@@ -1359,7 +1094,6 @@ mod tests {
             risk_flags: std::collections::HashMap::new(),
             key_steps: std::collections::HashMap::new(),
         });
-        app.concepts_enabled = true;
         app.rebuild_rows();
         app.selected_row = 0;
         app.move_selection(0);
@@ -1402,6 +1136,64 @@ mod tests {
             error: None,
         };
         terminal.draw(|f| render(f, &mut app)).unwrap();
+    }
+
+    /// The rows of the screen at a terminal size.
+    fn screen(app: &mut AppState, width: u16, height: u16) -> Vec<String> {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|f| render(f, app)).unwrap();
+        let buf = terminal.backend().buffer();
+        let row = |y| (0..width).map(|x| buf[(x, y)].symbol()).collect::<String>();
+        (0..height).map(row).collect()
+    }
+
+    #[test]
+    fn every_state_is_named_with_the_key_that_leaves_it() {
+        let map = analyze_diff(
+            DiffTarget {
+                repo_root: PathBuf::from("."),
+                spec: "HEAD".into(),
+                base_ref: None,
+                head_ref: None,
+                title: "test".into(),
+                description: None,
+                other_base: None,
+            },
+            &[],
+            &AnalyzeOptions {
+                scan_blast_radius: false,
+                max_blast_refs_per_item: 5,
+            },
+        );
+        let mut app = AppState::new(map, "claude".into());
+        assert_eq!(app.esc_step(), None);
+        assert!(screen(&mut app, 120, 30)[1].contains("AI not run  C ask claude"));
+
+        app.group_mode = GroupMode::Concepts;
+        app.rebuild_rows();
+        let card = screen(&mut app, 120, 30).join("\n");
+        assert!(card.contains("claude hasn't looked at this change yet"), "{card}");
+
+        app.group_mode = GroupMode::Flow;
+        app.unreviewed_only = true;
+        app.hide_tests = true;
+        app.zoom_code = true;
+        app.rebuild_rows();
+        for width in [80, 120] {
+            let rows = screen(&mut app, width, 30);
+            let named = rows[2].contains("unreviewed only") && rows[2].contains("no tests");
+            assert!(named || rows[2].contains("2 filters on"), "{}", rows[2]);
+            assert!(rows[2].contains("v all view options"), "{}", rows[2]);
+            assert!(rows[29].contains("Esc show outline"), "{}", rows[29]);
+        }
+
+        // Esc undoes one thing at a time, and the footer said which
+        app.escape();
+        assert!(!app.zoom_code && app.hide_tests);
+        assert!(screen(&mut app, 120, 30)[29].contains("Esc clear filters"));
+        app.escape();
+        assert!(app.active_filters().is_empty());
+        assert_eq!(app.esc_step(), None);
     }
 
     #[test]
@@ -1470,8 +1262,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(screen2.contains("[Z]AI-FULL"));
-        assert!(screen2.contains("[FULL]"));
+        assert!(screen2.contains("leave full screen") || screen2.contains("ASKING claude"));
         assert!(screen2.contains("Bullet 0:"));
     }
 }

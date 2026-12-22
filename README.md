@@ -21,17 +21,22 @@ review-mapper 1033 --dump --code # print the stories instead of opening the TUI
 
 | Key | |
 | --- | --- |
+| `v` | every view state in one panel, and how to switch it |
+| `Esc` | undo one thing; the footer says which |
 | `1`–`5` | Flow, Impact, AI Concepts, Crate, Files |
 | `j`/`k`, `J`/`K`, `{`/`}` | next line, step, story |
 | `Enter` on code | definitions of every name on that line, changed or not |
 | `Enter` on a heading | fold or unfold the step |
 | `g`, `[` | uses and users of the step, jump back |
-| `e`, `w`, `z` | full context, wrap, zoom |
+| `e`, `w`, `z` | whole functions, wrap, full width |
 | `R` | mark reviewed and go on |
 | `s` | only the key changes, about a fifth of the code (also `--key`) |
 | `i` | the author's description |
 | `b` | on a stacked branch: include or leave out the branch below it |
 | `F1` | everything else |
+
+The top rows say which view is open, what the AI is doing, and what is shown or filtered out. The
+footer names the pane your keys go to and what they do there.
 
 Short on time? `s` keeps only the code that matters most: core logic, locking, disk writes and
 changed behavior, spread over the whole change. These steps carry a `★` in the full view. After an
@@ -46,8 +51,9 @@ Reviewed marks are stored under `.git/review-mapper` and reopen when that code c
 
 Optional, through the `claude` CLI (or `agy` if `claude` isn't installed), and only when you ask. `--ai agy` picks `agy`, `--ai none` turns it off.
 
-- `C` groups the stories into concepts (tab `3`), still in call order, picks the key
-  changes, and marks possible defects under the line they're about. Results are cached per diff.
+- `C` opens AI Concepts (tab `3`) and starts the AI. It groups the stories into concepts, still in
+  call order, picks the key changes, and marks possible defects under the line they're about.
+  Results are cached per diff; `C` twice asks again.
 - `?` asks about the line under the cursor; `A` continues in the CLI itself.
 
 When the reviewed commit isn't checked out, both read an exported copy of it in

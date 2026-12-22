@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::time::Instant;
 
 use ratatui::widgets::ListState;
 
@@ -13,6 +14,7 @@ use crate::flow::{group_constants, keep_steps};
 use crate::outline::tree_prefixes_for;
 use crate::state_store::{load_cached_concepts, load_reviewed_items, save_reviewed_items};
 use crate::tui::doc::{Doc, DocLine, DocOptions, DocRow, LinkIndex, diff_of};
+use crate::tui::ui::truncate_str;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GroupMode {
@@ -25,13 +27,34 @@ pub enum GroupMode {
 }
 
 impl GroupMode {
-    pub fn label(self) -> &'static str {
+    pub fn key(self) -> char {
         match self {
-            GroupMode::Flow => "1:Flow",
-            GroupMode::Impact => "2:Impact",
-            GroupMode::Concepts => "3:Concepts",
-            GroupMode::Crate => "4:Crate",
-            GroupMode::Files => "5:Files",
+            GroupMode::Flow => '1',
+            GroupMode::Impact => '2',
+            GroupMode::Concepts => '3',
+            GroupMode::Crate => '4',
+            GroupMode::Files => '5',
+        }
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            GroupMode::Flow => "Flow",
+            GroupMode::Impact => "Impact",
+            GroupMode::Concepts => "AI Concepts",
+            GroupMode::Crate => "Crate",
+            GroupMode::Files => "Files",
+        }
+    }
+
+    /// How the view orders the change.
+    pub fn order(self) -> &'static str {
+        match self {
+            GroupMode::Flow => "in the order it runs",
+            GroupMode::Impact => "by kind of change",
+            GroupMode::Concepts => "by idea",
+            GroupMode::Crate => "by crate",
+            GroupMode::Files => "by file",
         }
     }
 
@@ -51,6 +74,174 @@ pub enum FocusPane {
     Map,
     Code,
     AiDrawer,
+}
+
+/// The AI's pass over the whole change (`C`). What it found is in `AppState::ai`.
+#[derive(Debug, Clone)]
+pub enum AiRun {
+    Idle,
+    Running(Instant),
+    Failed(String),
+}
+
+/// What Esc undoes, innermost first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EscStep {
+    AiFullScreen,
+    AiDrawer,
+    FullWidth,
+    UnchangedCode,
+    Search,
+    Concept,
+    Neighbors,
+    Filters,
+}
+
+impl EscStep {
+    pub fn label(self) -> &'static str {
+        match self {
+            EscStep::AiFullScreen => "leave full screen",
+            EscStep::AiDrawer => "close answers",
+            EscStep::FullWidth => "show outline",
+            EscStep::UnchangedCode => "back to the change",
+            EscStep::Search => "clear search",
+            EscStep::Concept => "all concepts",
+            EscStep::Neighbors => "leave neighbors",
+            EscStep::Filters => "clear filters",
+        }
+    }
+}
+
+/// A line of the view options panel (`v`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ViewOption {
+    Tab(GroupMode),
+    Everything,
+    KeyChanges,
+    Unreviewed,
+    Hazards,
+    HideTests,
+    HideNoise,
+    WholeFunctions,
+    Wrap,
+    FullWidth,
+    AskAi,
+}
+
+impl ViewOption {
+    pub const ALL: [ViewOption; 15] = [
+        ViewOption::Tab(GroupMode::Flow),
+        ViewOption::Tab(GroupMode::Impact),
+        ViewOption::Tab(GroupMode::Concepts),
+        ViewOption::Tab(GroupMode::Crate),
+        ViewOption::Tab(GroupMode::Files),
+        ViewOption::Everything,
+        ViewOption::KeyChanges,
+        ViewOption::Unreviewed,
+        ViewOption::Hazards,
+        ViewOption::HideTests,
+        ViewOption::HideNoise,
+        ViewOption::WholeFunctions,
+        ViewOption::Wrap,
+        ViewOption::FullWidth,
+        ViewOption::AskAi,
+    ];
+
+    pub fn section(self) -> &'static str {
+        match self {
+            ViewOption::Tab(_) => "View: how the change is ordered",
+            ViewOption::Everything | ViewOption::KeyChanges => "Show: how much of it",
+            ViewOption::WholeFunctions | ViewOption::Wrap | ViewOption::FullWidth => "Code",
+            ViewOption::AskAi => "AI",
+            _ => "Filters",
+        }
+    }
+
+    /// One of several, rather than on or off by itself.
+    pub fn is_choice(self) -> bool {
+        matches!(
+            self,
+            ViewOption::Tab(_) | ViewOption::Everything | ViewOption::KeyChanges
+        )
+    }
+
+    pub fn key(self) -> char {
+        match self {
+            ViewOption::Tab(mode) => mode.key(),
+            ViewOption::Everything | ViewOption::KeyChanges => 's',
+            ViewOption::Unreviewed => 'u',
+            ViewOption::Hazards => '!',
+            ViewOption::HideTests => 't',
+            ViewOption::HideNoise => 'n',
+            ViewOption::WholeFunctions => 'e',
+            ViewOption::Wrap => 'w',
+            ViewOption::FullWidth => 'z',
+            ViewOption::AskAi => 'C',
+        }
+    }
+
+    pub fn is_on(self, state: &AppState) -> bool {
+        match self {
+            ViewOption::Tab(mode) => state.group_mode == mode,
+            ViewOption::Everything => !state.key_only,
+            ViewOption::KeyChanges => state.key_only,
+            ViewOption::Unreviewed => state.unreviewed_only,
+            ViewOption::Hazards => state.hazards_only,
+            ViewOption::HideTests => state.hide_tests,
+            ViewOption::HideNoise => state.hide_noise,
+            ViewOption::WholeFunctions => state.expand_full_symbol,
+            ViewOption::Wrap => state.wrap_code,
+            ViewOption::FullWidth => state.zoom_code,
+            ViewOption::AskAi => false,
+        }
+    }
+
+    pub fn name(self, state: &AppState) -> String {
+        match self {
+            ViewOption::Tab(mode) => mode.name().into(),
+            ViewOption::Everything => "Everything".into(),
+            ViewOption::KeyChanges => "Key changes ★".into(),
+            ViewOption::Unreviewed => "Unreviewed only".into(),
+            ViewOption::Hazards => "Hazards only".into(),
+            ViewOption::HideTests => "Hide tests".into(),
+            ViewOption::HideNoise => "Hide noise".into(),
+            ViewOption::WholeFunctions => "Whole functions".into(),
+            ViewOption::Wrap => "Wrap long lines".into(),
+            ViewOption::FullWidth => "Full width".into(),
+            ViewOption::AskAi if state.ai.is_some() => "Ask again".into(),
+            ViewOption::AskAi => format!("Ask {}", state.ai_backend_name),
+        }
+    }
+
+    pub fn detail(self, state: &AppState) -> String {
+        match self {
+            ViewOption::Tab(GroupMode::Concepts) if state.ai.is_none() => {
+                "by idea, after you ask the AI".into()
+            }
+            ViewOption::Tab(mode) => mode.order().into(),
+            ViewOption::Everything => format!("all {} changes", state.map.items.len()),
+            ViewOption::KeyChanges => {
+                let by_ai = state.ai.as_ref().filter(|ai| !ai.key_steps.is_empty());
+                let picker = by_ai.map_or("size and risk", |ai| ai.backend.as_str());
+                format!("the {} that matter most, picked by {picker}", state.key_set().len())
+            }
+            ViewOption::Unreviewed => "leaves out what you marked with r".into(),
+            ViewOption::Hazards => format!(
+                "locking, disk writes, unsafe, panics ({})",
+                state.map.stats.hazard_items
+            ),
+            ViewOption::HideTests => "tests and benchmarks".into(),
+            ViewOption::HideNoise => "docs, config and repeated mechanical edits".into(),
+            ViewOption::WholeFunctions => "with their unchanged lines".into(),
+            ViewOption::Wrap => "instead of panning with h and l".into(),
+            ViewOption::FullWidth => "hides the outline".into(),
+            ViewOption::AskAi if state.ai_backend_name == "none" => "no AI available".into(),
+            ViewOption::AskAi if matches!(state.ai_run, AiRun::Running(_)) => {
+                "working on it".into()
+            }
+            ViewOption::AskAi => "names the concepts, picks key changes, flags defects".into(),
+        }
+    }
 }
 
 /// A visible row in the left Review Map tree.
@@ -122,6 +313,10 @@ pub enum ModalState {
     Help {
         scroll: usize,
     },
+    /// Every view state and the key that changes it.
+    Options {
+        selected: usize,
+    },
     Links {
         choices: Vec<LinkChoice>,
         selected: usize,
@@ -159,10 +354,10 @@ pub struct AppState {
     pub map: Arc<ReviewMap>,
     pub ai: Option<AiEnrichment>,
     pub ai_backend_name: String,
-    pub ai_clustering: bool,
-    pub concepts_enabled: bool,
+    pub ai_run: AiRun,
+    /// `C` was pressed with an answer already there; the next `C` asks again.
+    pub confirm_rerun: bool,
     pub concept_focus: Option<usize>,
-    pub ai_status_msg: Option<String>,
 
     pub group_mode: GroupMode,
     pub focus: FocusPane,
@@ -233,7 +428,6 @@ impl AppState {
     pub fn new(map: ReviewMap, ai_backend_name: String) -> Self {
         let reviewed = load_reviewed_items(&map);
         let cached_ai = load_cached_concepts(&map);
-        let has_cached_ai = cached_ai.is_some();
         let mut collapsed_groups = HashSet::new();
 
         // Skimmable stories start closed; on big changes the outline starts as a list of stories
@@ -257,30 +451,25 @@ impl AppState {
             .flat_map(|(i, story)| story.steps.iter().flat_map(FlowStep::parts).map(move |id| (id, i)))
             .collect();
         let restored_count = reviewed.len();
-        let startup_msg = match (restored_count, &cached_ai) {
-            (r, Some(ai)) if r > 0 => Some(format!(
-                "Restored {r} reviewed items & {} cached concepts ([3] Concepts)",
-                ai.concepts.len()
-            )),
-            (_, Some(ai)) => Some(format!(
-                "Loaded {} cached AI concepts for this diff — press [3] for Concepts",
-                ai.concepts.len()
-            )),
-            (r, None) if r > 0 => Some(format!("Restored {r} reviewed items from cache")),
-            _ if map.target.description.is_some() => {
-                Some("Press [i] to read the author's description".into())
+        let restored = match (restored_count, &cached_ai) {
+            (0, None) => None,
+            (r, None) => Some(format!("Restored {r} reviewed changes")),
+            (0, Some(ai)) => Some(format!("Restored {}'s answer, 3 shows it", ai.backend)),
+            (r, Some(ai)) => {
+                Some(format!("Restored {r} reviewed changes and {}'s answer", ai.backend))
             }
-            _ => None,
         };
+        let described = map.target.description.is_some();
+        let startup_msg =
+            restored.or(described.then(|| "i shows the author's description".to_string()));
 
         let mut state = Self {
             map: Arc::new(map),
             ai: cached_ai,
             ai_backend_name,
-            ai_clustering: false,
-            concepts_enabled: has_cached_ai,
+            ai_run: AiRun::Idle,
+            confirm_rerun: false,
             concept_focus: None,
-            ai_status_msg: startup_msg,
             group_mode: GroupMode::Flow,
             focus: FocusPane::Map,
             hide_noise: false,
@@ -324,7 +513,7 @@ impl AppState {
             ai_session_id: None,
             ai_interactive_started: false,
             modal: ModalState::None,
-            status_toast: None,
+            status_toast: startup_msg,
             should_quit: false,
             dirty: true,
         };
@@ -390,6 +579,123 @@ impl AppState {
         }
     }
 
+    /// The Concepts tab is open but the AI hasn't answered.
+    pub fn concepts_pending(&self) -> bool {
+        self.group_mode == GroupMode::Concepts && self.ai.is_none()
+    }
+
+    /// Letters go into a text field instead of being shortcuts.
+    pub fn is_typing(&self) -> bool {
+        self.search_active || (self.ai_drawer_open && self.ai_input_active)
+    }
+
+    /// Something is on screen that changes by itself.
+    pub fn is_waiting(&self) -> bool {
+        matches!(self.ai_run, AiRun::Running(_))
+    }
+
+    /// What narrows the view besides `s`: the key that turns it off, and what it does.
+    pub fn active_filters(&self) -> Vec<(&'static str, String)> {
+        let mut filters = Vec::new();
+        if self.unreviewed_only {
+            filters.push(("u", "unreviewed only".to_string()));
+        }
+        if self.hazards_only {
+            filters.push(("!", "hazards only".to_string()));
+        }
+        if self.hide_tests {
+            filters.push(("t", "no tests".to_string()));
+        }
+        if self.hide_noise {
+            filters.push(("n", "no noise".to_string()));
+        }
+        if let Some(index) = self.concept_focus {
+            filters.push(("f", format!("concept {} only", index + 1)));
+        }
+        if let Some(item) = self.subgraph_focus.and_then(|id| self.map.item(id)) {
+            filters.push(("f", format!("{} and neighbors", truncate_str(&item.name, 20))));
+        }
+        if !self.search_query.is_empty() && !self.search_active {
+            filters.push(("Esc", format!("matches {}", self.search_query)));
+        }
+        filters
+    }
+
+    pub fn esc_step(&self) -> Option<EscStep> {
+        let filtered =
+            self.unreviewed_only || self.hazards_only || self.hide_tests || self.hide_noise;
+        let external = matches!(self.code_view, Some(CodeViewTarget::ExternalCaller { .. }));
+        let steps = [
+            (self.ai_drawer_open && self.zoom_ai_drawer, EscStep::AiFullScreen),
+            (self.ai_drawer_open, EscStep::AiDrawer),
+            // Before the zoom, which was there when this code was opened
+            (external, EscStep::UnchangedCode),
+            (self.zoom_code, EscStep::FullWidth),
+            (!self.search_query.is_empty(), EscStep::Search),
+            (self.concept_focus.is_some(), EscStep::Concept),
+            (self.subgraph_focus.is_some(), EscStep::Neighbors),
+            (filtered, EscStep::Filters),
+        ];
+        steps.into_iter().find(|(applies, _)| *applies).map(|(_, step)| step)
+    }
+
+    /// Undoes one thing, the one the footer names.
+    pub fn escape(&mut self) {
+        let Some(step) = self.esc_step() else {
+            return;
+        };
+        match step {
+            EscStep::AiFullScreen => self.zoom_ai_drawer = false,
+            EscStep::AiDrawer => {
+                self.ai_drawer_open = false;
+                self.ai_input_active = false;
+                if self.focus == FocusPane::AiDrawer {
+                    self.focus = FocusPane::Code;
+                }
+            }
+            EscStep::UnchangedCode => self.navigate_back(),
+            EscStep::FullWidth => {
+                self.zoom_code = false;
+                self.focus = self.pre_zoom_focus;
+            }
+            EscStep::Search => self.search_query.clear(),
+            EscStep::Concept => self.concept_focus = None,
+            EscStep::Neighbors => self.subgraph_focus = None,
+            EscStep::Filters => {
+                self.unreviewed_only = false;
+                self.hazards_only = false;
+                self.hide_tests = false;
+                self.hide_noise = false;
+            }
+        }
+        if matches!(
+            step,
+            EscStep::Search | EscStep::Concept | EscStep::Neighbors | EscStep::Filters
+        ) {
+            self.rebuild_rows();
+        }
+        self.dirty = true;
+    }
+
+    /// Takes in the AI's answer without moving the reader.
+    pub fn ai_answered(&mut self, answer: AiEnrichment) {
+        self.ai = Some(answer);
+        self.ai_run = AiRun::Idle;
+        self.concept_focus = None;
+        if self.group_mode == GroupMode::Concepts {
+            self.rebuild_rows();
+            // Start at the first concept's overview
+            self.leave_code();
+            self.select_row(0);
+        } else if self.key_only {
+            // The AI's picks replace the ones shown
+            self.rebuild_rows();
+        } else if matches!(self.code_view, Some(CodeViewTarget::Story)) {
+            self.rebuild_doc();
+        }
+        self.dirty = true;
+    }
+
     pub fn toggle_key_only(&mut self) {
         if !self.key_only && self.key_set().is_empty() {
             self.status_toast = Some("No part of this change stands out, so all of it is shown".into());
@@ -402,12 +708,10 @@ impl AppState {
             let size = |id: &ItemId| self.map.items[*id].additions + self.map.items[*id].deletions;
             let total = self.map.stats.git_additions + self.map.stats.git_deletions;
             self.status_toast = Some(format!(
-                "The {} changes that matter most, {} of {total} changed lines. s shows everything.",
+                "Only the {} changes that matter most, {} of {total} changed lines",
                 key.len(),
                 key.iter().map(size).sum::<usize>()
             ));
-        } else {
-            self.status_toast = Some("Showing everything".into());
         }
         self.rebuild_rows();
     }
@@ -549,7 +853,7 @@ impl AppState {
                 }
             }
             GroupMode::Concepts => {
-                if let Some(ai) = self.ai.as_ref().filter(|_| self.concepts_enabled) {
+                if let Some(ai) = self.ai.as_ref() {
                     let visible: HashSet<ItemId> = visible_ids.iter().copied().collect();
                     for (idx, concept) in ai.concepts.iter().enumerate() {
                         if self.concept_focus.is_none_or(|focus| focus == idx) {
@@ -944,12 +1248,11 @@ impl AppState {
                 .rev()
                 .find(|&i| matches!(self.rows[i], MapRow::GroupHeader { .. }));
             self.selected_row = header.unwrap_or(0);
-            self.status_toast = Some("Collapsed all groups (press [c] again to expand)".into());
+            self.status_toast = Some("Folded all, c opens them again".into());
         } else {
             for (k, _) in keys {
                 self.collapsed_groups.remove(&k);
             }
-            self.status_toast = Some("Expanded all groups".into());
         }
         self.rebuild_rows();
     }
@@ -1338,25 +1641,14 @@ impl AppState {
     pub fn toggle_subgraph_focus(&mut self) {
         if self.concept_focus.is_some() {
             self.concept_focus = None;
-            self.status_toast = Some("Exited concept focus mode".into());
             self.rebuild_rows();
             return;
         }
         // In `3:Concepts`, pressing `f` on a Concept header isolates JUST that concept!
         if self.group_mode == GroupMode::Concepts {
             if let Some(ci) = self.selected_concept_header() {
-                let title = self
-                    .ai
-                    .as_ref()
-                    .and_then(|ai| ai.concepts.get(ci))
-                    .map(|c| c.title.clone())
-                    .unwrap_or_default();
                 self.concept_focus = Some(ci);
                 self.collapsed_groups.remove(&format!("concept:{ci}"));
-                self.status_toast = Some(format!(
-                    "Focused Concept #{}: `{title}` (press [f] or [Esc] to show all concepts)",
-                    ci + 1
-                ));
                 self.rebuild_rows();
                 return;
             }
@@ -1364,17 +1656,8 @@ impl AppState {
 
         if self.subgraph_focus.is_some() {
             self.subgraph_focus = None;
-            self.status_toast = Some("Exited subgraph focus mode".into());
         } else if let Some(id) = self.current_item_id() {
-            let name = self
-                .map
-                .item(id)
-                .map(|i| i.name.clone())
-                .unwrap_or_default();
             self.subgraph_focus = Some(id);
-            self.status_toast = Some(format!(
-                "Subgraph focus: `{name}` + callers/callees/tests (press [f] or [Esc] to exit)"
-            ));
         }
         self.rebuild_rows();
     }
@@ -1455,6 +1738,27 @@ impl AppState {
         self.expand_full_symbol = !self.expand_full_symbol;
         if matches!(self.code_view, Some(CodeViewTarget::Story)) {
             self.rebuild_doc();
+        }
+    }
+
+    /// Hands the keys to the outline, showing it if the code had the full width.
+    pub fn leave_code(&mut self) {
+        self.zoom_code = false;
+        if self.focus == FocusPane::Code {
+            self.focus = FocusPane::Map;
+        }
+    }
+
+    /// What Enter does on the cursor line, if anything.
+    pub fn enter_action(&self) -> Option<&'static str> {
+        if !matches!(self.code_view, Some(CodeViewTarget::Story)) {
+            return None;
+        }
+        match self.doc.rows.get(self.cursor)?.line {
+            DocLine::Header => Some("fold"),
+            DocLine::Folded(_) => Some("unfold"),
+            DocLine::Code { .. } => Some("definitions"),
+            _ => None,
         }
     }
 

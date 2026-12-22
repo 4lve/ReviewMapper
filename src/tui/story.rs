@@ -64,9 +64,9 @@ pub fn render_story_pane(f: &mut Frame, state: &mut AppState, area: Rect) {
     });
     let percent = (state.cursor + 1) * 100 / state.doc.rows.len().max(1);
     let mode = match (state.expand_full_symbol, state.wrap_code) {
-        (true, true) => "full · wrap · ",
-        (true, false) => "full · ",
-        (false, true) => "wrap · ",
+        (true, true) => "whole functions · wrapped · ",
+        (true, false) => "whole functions · ",
+        (false, true) => "wrapped · ",
         (false, false) => "",
     };
     let block = Block::default()
