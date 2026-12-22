@@ -54,7 +54,11 @@ Optional, through the `claude` CLI (or `agy` if `claude` isn't installed), and o
 - `C` opens AI Concepts (tab `3`) and starts the AI. It groups the stories into concepts, still in
   call order, picks the key changes, and marks possible defects under the line they're about.
   Results are cached per diff; `C` twice asks again.
-- `?` asks about the line under the cursor; `A` continues in the CLI itself.
+- `?` asks about the line under the cursor. `A` opens the same conversation in the CLI itself: it
+  knows what you're looking at and what you asked before, and waits for you to type.
+
+`claude` runs on your Claude plan's included usage: the tool ignores API keys in the environment and
+turns fast mode off, since those bill separately.
 
 When the reviewed commit isn't checked out, both read an exported copy of it in
 `~/.cache/review-mapper` (the last three are kept), never whatever branch you happen to be on.

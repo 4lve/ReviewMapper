@@ -110,7 +110,7 @@ impl Doc {
 
     fn push_ai_note(&mut self, step: Option<ItemId>, depth: usize, note: &AiNote) {
         let mark = if note.kind == NoteKind::Key { "★" } else { "▲" };
-        for (i, row) in wrap_words(note.text, 84).into_iter().enumerate() {
+        for (i, row) in wrap_words(note.text, NOTE_WIDTH).into_iter().enumerate() {
             let text = if i == 0 { format!("{mark} AI: {row}") } else { format!("      {row}") };
             self.push(step, depth, DocLine::Note(note.kind, text));
         }
@@ -205,6 +205,9 @@ impl<'a> AiNote<'a> {
         key.into_iter().chain(flags).collect()
     }
 }
+
+/// Fits beside the outline on a 120 column terminal, a few calls deep.
+const NOTE_WIDTH: usize = 62;
 
 /// Breaks at spaces so notes stay readable without wrapping the code pane.
 fn wrap_words(text: &str, width: usize) -> Vec<String> {

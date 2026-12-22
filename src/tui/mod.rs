@@ -12,8 +12,7 @@ use std::panic;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -27,8 +26,9 @@ use ratatui::widgets::ListState;
 
 use crate::ai::{
     Question,
-    AiBackendKind, AsyncBridge, WorkerEvent, build_interactive_handoff_prompt, create_backend,
+    AiBackendKind, AsyncBridge, WorkerEvent, create_backend,
 };
+use crate::ai::chat::{Focus, Launch, background};
 use crate::define::DefinitionBody;
 use crate::git::{head_is_checked_out, reviewed_checkout};
 use crate::model::{DiffTarget, ReviewMap};
@@ -45,15 +45,8 @@ enum ExternalAction {
         path: PathBuf,
         line: usize,
     },
-    LaunchInteractiveAi {
-        backend: String,
-        repo_root: PathBuf,
-        prompt: String,
-        resume_session_id: Option<String>,
-        continue_last: bool,
-        new_claude_session_id: Option<String>,
-        symbol_label: String,
-    },
+    /// Continue in the AI's own terminal app
+    OpenChat(Launch),
 }
 
 /// `load` analyzes another target of the same repository.
@@ -150,25 +143,11 @@ fn run_event_loop(
                             ExternalAction::OpenEditor { path, line } => {
                                 open_in_editor(terminal, &path, line);
                             }
-                            ExternalAction::LaunchInteractiveAi {
-                                backend,
-                                repo_root,
-                                prompt,
-                                resume_session_id,
-                                continue_last,
-                                new_claude_session_id,
-                                symbol_label,
-                            } => {
-                                launch_interactive_ai(
-                                    terminal,
-                                    &backend,
-                                    &repo_root,
-                                    &prompt,
-                                    resume_session_id.as_deref(),
-                                    continue_last,
-                                    new_claude_session_id.as_deref(),
-                                    &symbol_label,
-                                );
+                            ExternalAction::OpenChat(chat) => {
+                                match with_terminal_released(terminal, || chat.run()) {
+                                    Ok(session) => app.ai_session_id = session,
+                                    Err(e) => app.status_toast = Some(format!("{e:#}")),
+                                }
                             }
                         }
                     }
@@ -228,96 +207,19 @@ fn open_in_editor(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn launch_interactive_ai(
+/// Gives the terminal to another program while `run` lasts.
+fn with_terminal_released<T>(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
-    backend: &str,
-    repo_root: &std::path::Path,
-    prompt: &str,
-    resume_session_id: Option<&str>,
-    continue_last: bool,
-    new_claude_session_id: Option<&str>,
-    symbol_label: &str,
-) {
+    run: impl FnOnce() -> T,
+) -> T {
     let _ = disable_raw_mode();
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
     let _ = terminal.show_cursor();
-
-    let mode_label = if resume_session_id.is_some() || continue_last {
-        "resuming"
-    } else {
-        "starting"
-    };
-    eprintln!(
-        "\n[review-mapper] {mode_label} interactive `{backend}` anchored to `{symbol_label}` (exit to return)…\n"
-    );
-
-    let mut cmd = Command::new(backend);
-    cmd.current_dir(repo_root);
-
-    match backend {
-        "agy" => {
-            if let Some(cid) = resume_session_id {
-                cmd.args(["--resume", cid]);
-            } else if continue_last {
-                cmd.arg("--continue");
-            }
-            cmd.args(["--prompt-interactive", prompt]);
-        }
-        "claude" => {
-            if let Some(sid) = resume_session_id {
-                cmd.args(["--resume", sid]);
-            } else if let Some(new_sid) = new_claude_session_id {
-                cmd.args(["--session-id", new_sid]);
-            }
-            cmd.arg(prompt);
-        }
-        _ => {
-            cmd.arg(prompt);
-        }
-    }
-
-    let _ = cmd.status();
-
+    let result = run();
     let _ = enable_raw_mode();
     let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
     let _ = terminal.clear();
-}
-
-fn generate_uuid_v4() -> String {
-    static COUNTER: AtomicU64 = AtomicU64::new(1);
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let pid = u64::from(std::process::id());
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-
-    let mut hi = (nanos as u64) ^ pid.rotate_left(17) ^ seq.wrapping_mul(0x9e3779b97f4a7c15);
-    let mut lo = ((nanos >> 64) as u64) ^ (nanos as u64).rotate_left(31) ^ pid.wrapping_mul(0xbf58476d1ce4e5b9);
-    // SplitMix64 mixing
-    hi = (hi ^ (hi >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    hi = (hi ^ (hi >> 27)).wrapping_mul(0x94d049bb133111eb);
-    lo = (lo ^ (lo >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
-    lo = (lo ^ (lo >> 27)).wrapping_mul(0x94d049bb133111eb);
-
-    // Set RFC 4122 version 4 & variant bits
-    hi = (hi & 0xffff_ffff_ffff_0fff) | 0x0000_0000_0000_4000;
-    lo = (lo & 0x3fff_ffff_ffff_ffff) | 0x8000_0000_0000_0000;
-
-    let bytes: [u8; 16] = {
-        let mut b = [0u8; 16];
-        b[..8].copy_from_slice(&hi.to_be_bytes());
-        b[8..].copy_from_slice(&lo.to_be_bytes());
-        b
-    };
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        bytes[0], bytes[1], bytes[2], bytes[3],
-        bytes[4], bytes[5],
-        bytes[6], bytes[7],
-        bytes[8], bytes[9],
-        bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]
-    )
+    result
 }
 
 fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) -> bool {
@@ -348,11 +250,15 @@ fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) -> bool {
                     match result {
                         Ok(resp) => {
                             entry.answer = resp.text;
-                            if let Some(sid) = resp.session_id {
-                                app.ai_session_id = Some(sid);
-                            }
+                            entry.session = resp.session_id.clone();
+                            app.ai_session_id = resp.session_id;
                         }
-                        Err(err) => entry.answer = format!("Error: {err}"),
+                        Err(err) => {
+                            entry.answer = format!("Error: {err}");
+                            entry.failed = true;
+                            // Start over next time, in case the conversation itself is gone
+                            app.ai_session_id = None;
+                        }
                     }
                     app.qa_show_latest = true;
                 }
@@ -483,8 +389,11 @@ fn handle_key(
                 app.toggle_zoom_ai_drawer();
             }
             KeyCode::F(3) => {
-                let draft = std::mem::take(&mut app.ai_input);
-                return prepare_interactive_ai_action(app, Some(&draft));
+                let action = open_chat(app);
+                if action.is_some() {
+                    app.ai_input.clear();
+                }
+                return action;
             }
             KeyCode::Char('z') if key.modifiers.contains(KeyModifiers::ALT) => {
                 app.toggle_zoom_ai_drawer();
@@ -516,18 +425,17 @@ fn handle_key(
                             .item(item_id)
                             .map(|i| i.name.clone())
                             .unwrap_or_else(|| "symbol".into());
-                        let answered = app.qa_history.iter().filter(|e| !e.pending);
-                        let mut earlier: Vec<(String, String)> = answered
-                            .rev()
-                            .take(3)
-                            .map(|e| (e.question.clone(), e.answer.clone()))
-                            .collect();
-                        earlier.reverse();
+                        // Two questions at once can't share a conversation
+                        let busy = app.qa_history.iter().any(|e| e.pending);
+                        let session = app.ai_session_id.clone().filter(|_| !busy);
+                        let earlier = app.questions_outside(session.as_deref());
                         let question = Question {
                             item_id,
                             text: q.clone(),
                             line: app.cursor_file_line(),
+                            session,
                             earlier,
+                            ai: app.ai.clone(),
                         };
                         let qa_index = app.qa_history.len();
                         app.qa_history.push(QaEntry {
@@ -536,6 +444,8 @@ fn handle_key(
                             question: q.clone(),
                             answer: String::new(),
                             pending: true,
+                            failed: false,
+                            session: None,
                         });
                         app.qa_show_latest = true;
                         app.ai_input.clear();
@@ -740,7 +650,7 @@ fn handle_key(
             };
         }
         KeyCode::Char('A') | KeyCode::F(3) => {
-            return prepare_interactive_ai_action(app, None);
+            return open_chat(app);
         }
         KeyCode::Char('C') => {
             // Show where the answer goes, and don't throw one away on a stray key
@@ -1080,52 +990,39 @@ fn editor_root(target: &DiffTarget) -> PathBuf {
     reviewed_checkout(target).unwrap_or_else(|_| target.repo_root.clone())
 }
 
-fn prepare_interactive_ai_action(
-    app: &mut AppState,
-    draft_question: Option<&str>,
-) -> Option<ExternalAction> {
+/// Opens the AI's own app on this conversation. Only something already typed gets sent.
+fn open_chat(app: &mut AppState) -> Option<ExternalAction> {
     if app.ai_backend_name == "none" {
-        app.status_toast = Some("No AI backend available (install `agy` or `claude`)".into());
+        app.status_toast = Some("No AI backend available (install `claude` or `agy`)".into());
         return None;
     }
-
-    let checkout = match reviewed_checkout(&app.map.target) {
+    if app.qa_history.iter().any(|e| e.pending) {
+        app.status_toast = Some(format!(
+            "{} is still answering, A opens the chat after that",
+            app.ai_backend_name
+        ));
+        return None;
+    }
+    let cwd = match reviewed_checkout(&app.map.target) {
         Ok(dir) => dir,
         Err(e) => {
             app.status_toast = Some(format!("{e:#}"));
             return None;
         }
     };
-    let item_id = app.current_item_id();
-    let symbol_label = item_id
-        .and_then(|id| app.map.item(id))
-        .map(|i| i.qualified_name.clone())
-        .unwrap_or_else(|| app.map.target.title.clone());
-
-    let is_resume = app.ai_session_id.is_some()
-        || (app.ai_backend_name == "agy" && app.ai_interactive_started);
-    let prompt = build_interactive_handoff_prompt(&app.map, item_id, draft_question, is_resume);
-
-    let (resume_session_id, continue_last, new_claude_session_id) =
-        if let Some(sid) = app.ai_session_id.clone() {
-            (Some(sid), false, None)
-        } else if app.ai_backend_name == "claude" {
-            let new_sid = generate_uuid_v4();
-            app.ai_session_id = Some(new_sid.clone());
-            (None, false, Some(new_sid))
-        } else {
-            let cont = app.ai_interactive_started;
-            app.ai_interactive_started = true;
-            (None, cont, None)
-        };
-
-    Some(ExternalAction::LaunchInteractiveAi {
+    let session = app.ai_session_id.clone();
+    let focus = Focus {
+        item: app.current_item_id(),
+        line: app.cursor_file_line(),
+        earlier: &app.questions_outside(session.as_deref()),
+        ai: app.ai.as_ref(),
+    };
+    let draft = Some(app.ai_input.trim()).filter(|d| !d.is_empty()).map(str::to_string);
+    Some(ExternalAction::OpenChat(Launch {
         backend: app.ai_backend_name.clone(),
-        repo_root: checkout,
-        prompt,
-        resume_session_id,
-        continue_last,
-        new_claude_session_id,
-        symbol_label,
-    })
+        cwd,
+        background: background(&app.map, &focus, false),
+        session,
+        draft,
+    }))
 }

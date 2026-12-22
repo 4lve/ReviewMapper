@@ -7,7 +7,7 @@ use ratatui::widgets::ListState;
 use crate::define::{Definition, definitions_on_line};
 use crate::git::read_file_at_target;
 use crate::model::{
-    AiEnrichment, BlastRadiusRef, DiffLineKind, FlowStep, ImpactCategory, ItemId, ReviewMap,
+    AiConcept, AiEnrichment, BlastRadiusRef, DiffLineKind, FlowStep, ImpactCategory, ItemId, ReviewMap,
     StoryKind,
 };
 use crate::flow::{group_constants, keep_steps};
@@ -296,6 +296,9 @@ pub struct QaEntry {
     pub question: String,
     pub answer: String,
     pub pending: bool,
+    pub failed: bool,
+    /// The AI's conversation holding this question.
+    pub session: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -412,10 +415,8 @@ pub struct AppState {
     pub qa_scroll: usize,
     /// Keep the newest question at the top of the drawer until the reader scrolls.
     pub qa_show_latest: bool,
-    /// Captured `agy` conversation_id / `claude` session_id for seamless interactive resume (`A`).
+    /// The AI's conversation that `?` asks in and `A` opens.
     pub ai_session_id: Option<String>,
-    /// Tracks whether we've already launched an interactive `agy` session in this review.
-    pub ai_interactive_started: bool,
 
     pub modal: ModalState,
     pub status_toast: Option<String>,
@@ -510,7 +511,6 @@ impl AppState {
             qa_scroll: 0,
             qa_show_latest: true,
             ai_session_id: None,
-            ai_interactive_started: false,
             modal: ModalState::None,
             status_toast: startup_msg,
             should_quit: false,
@@ -595,6 +595,16 @@ impl AppState {
     /// Letters go into a text field instead of being shortcuts.
     pub fn is_typing(&self) -> bool {
         self.search_active || (self.ai_drawer_open && self.ai_input_active)
+    }
+
+    /// Answered questions that `session` doesn't hold, oldest first.
+    pub fn questions_outside(&self, session: Option<&str>) -> Vec<(String, String)> {
+        self.qa_history
+            .iter()
+            .filter(|e| !e.pending && !e.failed)
+            .filter(|e| session.is_none() || e.session.as_deref() != session)
+            .map(|e| (format!("(about {}) {}", e.item_label, e.question), e.answer.clone()))
+            .collect()
     }
 
     /// Something is on screen that changes by itself.
@@ -1672,6 +1682,22 @@ impl AppState {
         self.rebuild_rows();
     }
 
+    /// Roughly how many rows a concept's overview takes; drawing it clamps to the real number.
+    fn overview_lines(&self, concept: &AiConcept) -> usize {
+        let rows = |text: &str| text.len() / 40 + 2;
+        let notes: usize = concept
+            .item_ids
+            .iter()
+            .map(|id| {
+                let Some(ai) = &self.ai else { return 0 };
+                let flags = ai.risk_flags.get(id).into_iter().flatten();
+                let key = ai.key_steps.get(id).map_or(0, |k| rows(&k.why));
+                flags.map(|f| rows(&f.reason)).sum::<usize>() + key
+            })
+            .sum();
+        rows(&concept.intent) + notes + 2 * concept.stories.len() + 12
+    }
+
     /// Moves the cursor in a story, or scrolls the other code views.
     pub fn scroll_code(&mut self, delta: isize) {
         self.dirty = true;
@@ -1687,7 +1713,7 @@ impl AppState {
                 .ai
                 .as_ref()
                 .and_then(|ai| ai.concepts.get(*ci))
-                .map(|ch| ch.item_ids.len() + 20)
+                .map(|ch| self.overview_lines(ch))
                 .unwrap_or(0),
             Some(CodeViewTarget::ExternalCaller { lines, .. }) => lines.len(),
             None => 0,

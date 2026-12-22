@@ -8,9 +8,10 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 use crate::ai::{
-    AiBackend, CLUSTER_JSON_SCHEMA, QaResponse, Question, build_anchored_qa_prompt, build_cluster_prompt,
+    AiBackend, CLUSTER_JSON_SCHEMA, QaResponse, Question, build_cluster_prompt,
     parse_enrichment_json,
 };
+use crate::ai::chat::{BackgroundDir, Focus, background, message, plan_command};
 use crate::git::reviewed_checkout;
 use crate::model::{AiEnrichment, ReviewMap};
 
@@ -72,10 +73,11 @@ impl AiBackend for AgyBackend {
     }
 
     fn ask_anchored(&self, map: &ReviewMap, question: &Question) -> Result<QaResponse> {
-        let prompt = clamp_argv_prompt(&build_anchored_qa_prompt(map, question), MAX_ARGV_PROMPT);
-        let stdout = run_cli(
-            "agy",
-            &[
+        let prompt = clamp_argv_prompt(&message(map, question), MAX_ARGV_PROMPT);
+        let background = question_background(map, question)?;
+        let handed_over = background.args("agy", question.session.as_deref());
+        let mut args: Vec<&str> = handed_over.iter().map(String::as_str).collect();
+        args.extend([
                 "--sandbox",
                 "--disable-slash-commands",
                 "--effort",
@@ -86,7 +88,10 @@ impl AiBackend for AgyBackend {
                 "json",
                 "--print",
                 &prompt,
-            ],
+        ]);
+        let stdout = run_cli(
+            "agy",
+            &args,
             None,
             &reviewed_checkout(&map.target)?,
             AI_QA_TIMEOUT,
@@ -138,29 +143,42 @@ impl AiBackend for ClaudeBackend {
     }
 
     fn ask_anchored(&self, map: &ReviewMap, question: &Question) -> Result<QaResponse> {
-        let prompt = build_anchored_qa_prompt(map, question);
-        // Omit `--no-session-persistence` on Q&A so the returned `session_id` can be promoted
-        // seamlessly into a full interactive `claude --resume <id>` session when pressing `A`!
+        let prompt = message(map, question);
+        let background = question_background(map, question)?;
+        let handed_over = background.args("claude", question.session.as_deref());
+        // The session is kept, so later questions and `A` continue it
+        let mut args: Vec<&str> = handed_over.iter().map(String::as_str).collect();
+        args.extend([
+            "-p",
+            "--output-format",
+            "json",
+            "--strict-mcp-config",
+            "--permission-mode",
+            "plan",
+            "--tools",
+            "Read,Grep,Glob",
+            "--allowedTools",
+            "Read,Grep,Glob",
+        ]);
         let stdout = run_cli(
             "claude",
-            &[
-                "-p",
-                "--output-format",
-                "json",
-                "--strict-mcp-config",
-                "--permission-mode",
-                "plan",
-                "--tools",
-                "Read,Grep,Glob",
-                "--allowedTools",
-                "Read,Grep,Glob",
-            ],
+            &args,
             Some(&prompt),
             &reviewed_checkout(&map.target)?,
             AI_QA_TIMEOUT,
         )?;
         extract_qa_response(&stdout)
     }
+}
+
+fn question_background(map: &ReviewMap, question: &Question) -> Result<BackgroundDir> {
+    let focus = Focus {
+        item: Some(question.item_id),
+        line: question.line,
+        earlier: &question.earlier,
+        ai: question.ai.as_ref(),
+    };
+    BackgroundDir::new(&background(map, &focus, true))
 }
 
 fn clamp_argv_prompt(prompt: &str, max_bytes: usize) -> String {
@@ -185,7 +203,7 @@ fn run_cli(
     cwd: &Path,
     timeout: Duration,
 ) -> Result<String> {
-    let mut cmd = Command::new(bin);
+    let mut cmd = plan_command(bin);
     cmd.args(args)
         .current_dir(cwd)
         .stdout(Stdio::piped())

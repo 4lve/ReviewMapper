@@ -408,23 +408,26 @@ fn render_concept_overview_pane(
     let files: std::collections::BTreeSet<&str> =
         items.iter().map(|i| i.file_path.as_str()).collect();
 
-    let mut body = vec![
-        Line::from(Span::styled(concept.intent.clone(), Style::default().fg(Color::White))),
-        Line::from(vec![
-            Span::styled(
-                format!("+{}", items.iter().map(|i| i.additions).sum::<usize>()),
-                Style::default().fg(COLOR_GREEN),
-            ),
-            Span::styled(
-                format!(" -{}", items.iter().map(|i| i.deletions).sum::<usize>()),
-                Style::default().fg(COLOR_RED),
-            ),
-            Span::styled(
-                format!(" in {} files, {done}/{total_steps} steps reviewed", files.len()),
-                muted,
-            ),
-        ]),
-    ];
+    let white = Style::default().fg(Color::White);
+    let mut body: Vec<Line> = concept
+        .intent
+        .lines()
+        .map(|l| Line::from(Span::styled(l.to_string(), white)))
+        .collect();
+    body.push(Line::from(vec![
+        Span::styled(
+            format!("+{}", items.iter().map(|i| i.additions).sum::<usize>()),
+            Style::default().fg(COLOR_GREEN),
+        ),
+        Span::styled(
+            format!(" -{}", items.iter().map(|i| i.deletions).sum::<usize>()),
+            Style::default().fg(COLOR_RED),
+        ),
+        Span::styled(
+            format!(" in {} files, {done}/{total_steps} steps reviewed", files.len()),
+            muted,
+        ),
+    ]));
     let builds_on: Vec<String> = concept
         .depends_on
         .iter()
@@ -451,7 +454,7 @@ fn render_concept_overview_pane(
                 Span::styled(item.label(), Style::default().fg(Color::White)),
                 Span::styled(format!(":{line}  "), muted),
                 Span::styled(
-                    flag.reason.clone(),
+                    one_line(&flag.reason),
                     Style::default().fg(severity_color(flag.severity)),
                 ),
             ]));
@@ -470,7 +473,7 @@ fn render_concept_overview_pane(
             body.push(Line::from(vec![
                 Span::styled("★ ", Style::default().fg(COLOR_YELLOW)),
                 Span::styled(item.label(), Style::default().fg(Color::White)),
-                Span::styled(format!(":{line}  {}", note.why), muted),
+                Span::styled(format!(":{line}  {}", one_line(&note.why)), muted),
             ]));
         }
     }
@@ -511,6 +514,11 @@ fn render_concept_overview_pane(
         .wrap(Wrap { trim: false })
         .scroll((scroll as u16, 0));
     f.render_widget(text, inner);
+}
+
+/// Line breaks the AI put in would vanish inside a line, gluing words together.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -917,7 +925,7 @@ fn render_help_modal(f: &mut Frame, scroll: &mut usize) {
         )),
         Line::from("  C                   Open AI Concepts and ask the AI; twice to ask again"),
         Line::from("  ?                   Ask about the line under the cursor"),
-        Line::from("  A / F3              Continue in the agy / claude terminal app"),
+        Line::from("  A / F3              Continue the chat in the claude / agy app; you type next"),
         Line::from("  Z / F2 (or z in AI) Answers in full screen"),
         Line::from("  ↑/↓ Ctrl+u/d PgUp/Dn Scroll the answers, also while typing"),
         Line::from("  H                   Send symbol anchor + note to live `hc` terminal"),
@@ -1235,6 +1243,8 @@ mod tests {
             question: "How does it work?".into(),
             answer,
             pending: false,
+            failed: false,
+            session: None,
         });
 
         let backend = TestBackend::new(130, 36);
