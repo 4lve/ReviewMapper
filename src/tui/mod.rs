@@ -2,6 +2,7 @@ pub mod chrome;
 pub mod doc;
 pub mod highlight;
 pub mod markdown;
+pub mod review;
 pub mod state;
 pub mod story;
 pub mod ui;
@@ -29,7 +30,9 @@ use crate::ai::{
     AiBackendKind, AsyncBridge, WorkerEvent, create_backend,
 };
 use crate::ai::chat::{Focus, Launch, background};
+use crate::ai::cli::stop_running;
 use crate::define::DefinitionBody;
+use crate::fix::remove_copies;
 use crate::git::{head_is_checked_out, reviewed_checkout};
 use crate::model::{DiffTarget, ReviewMap};
 use crate::state_store::save_cached_concepts;
@@ -75,6 +78,7 @@ pub fn run_tui(
         match run_event_loop(&mut terminal, &mut app, &bridge) {
             Ok(Some(spec)) => match load(&spec) {
                 Ok(map) => {
+                    stop_running();
                     // A fresh channel, so late answers about the old diff go nowhere
                     bridge = AsyncBridge::new(backend.clone());
                     let key_only = app.key_only;
@@ -93,6 +97,8 @@ pub fn run_tui(
         }
     };
 
+    stop_running();
+    remove_copies();
     restore_terminal(&mut terminal);
     res
 }
@@ -120,7 +126,7 @@ fn run_event_loop(
 ) -> Result<Option<String>> {
     let mut last_draw = Instant::now();
     while !app.should_quit {
-        let tick = app.is_waiting() && last_draw.elapsed() >= Duration::from_secs(1);
+        let tick = app.is_ticking() && last_draw.elapsed() >= Duration::from_secs(1);
         if drain_worker_events(app, bridge) || tick {
             app.dirty = true;
         }
@@ -263,6 +269,12 @@ fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) -> bool {
                     app.qa_show_latest = true;
                 }
             }
+            WorkerEvent::ReviewChecking(n) => {
+                app.review.work = review::Work::Checking(Instant::now(), n);
+            }
+            WorkerEvent::ReviewDone(result) => review::review_done(app, result),
+            WorkerEvent::FixDone(result) => review::fix_done(app, result),
+            WorkerEvent::ChecksDone(result) => review::checks_done(app, result),
             WorkerEvent::HerdrTerminals(res) => {
                 if let ModalState::HerdrSend {
                     terminals,
@@ -300,7 +312,7 @@ fn handle_key(
     key: KeyEvent,
 ) -> Option<ExternalAction> {
     app.status_toast = None;
-    let confirmed = std::mem::take(&mut app.confirm_rerun);
+    let confirmed = app.confirm.take() == Some(key.code);
 
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
         app.should_quit = true;
@@ -419,18 +431,21 @@ fn handle_key(
             KeyCode::Enter => {
                 let q = app.ai_input.trim().to_string();
                 if !q.is_empty() {
-                    if let Some(item_id) = app.current_item_id() {
-                        let label = app
-                            .map
-                            .item(item_id)
-                            .map(|i| i.name.clone())
-                            .unwrap_or_else(|| "symbol".into());
+                    let issue = app.review_issue().cloned();
+                    let item_id = app.current_item_id();
+                    if issue.is_some() || item_id.is_some() {
+                        let label = match (&issue, item_id.and_then(|id| app.map.item(id))) {
+                            (Some(issue), _) => issue.place(),
+                            (None, Some(item)) => item.name.clone(),
+                            (None, None) => "symbol".into(),
+                        };
                         // Two questions at once can't share a conversation
                         let busy = app.qa_history.iter().any(|e| e.pending);
                         let session = app.ai_session_id.clone().filter(|_| !busy);
                         let earlier = app.questions_outside(session.as_deref());
                         let question = Question {
                             item_id,
+                            issue,
                             text: q.clone(),
                             line: app.cursor_file_line(),
                             session,
@@ -450,6 +465,8 @@ fn handle_key(
                         app.qa_show_latest = true;
                         app.ai_input.clear();
                         bridge.trigger_qa(Arc::clone(&app.map), question, qa_index);
+                    } else {
+                        app.status_toast = Some("Select some code or an issue to ask about".into());
                     }
                 }
             }
@@ -464,8 +481,21 @@ fn handle_key(
         return None;
     }
 
-    // 4. Global & pane shortcuts
+    // 4. The review tab's own keys
+    if app.group_mode == GroupMode::Review
+        && app.focus != FocusPane::AiDrawer
+        && let Some(action) = review::handle_key(app, bridge, key, confirmed)
+    {
+        return action;
+    }
+
+    // 5. Global & pane shortcuts
     match key.code {
+        KeyCode::Char('q' | 'b') if app.review.is_busy() && !confirmed => {
+            app.confirm = Some(key.code);
+            let work = review::work_text(app).unwrap_or_default();
+            app.status_toast = Some(format!("{work}. The same key again stops that"));
+        }
         KeyCode::Char('q') => app.should_quit = true,
         KeyCode::F(1) => app.modal = ModalState::Help { scroll: 0 },
         KeyCode::Char('v') => {
@@ -530,6 +560,11 @@ fn handle_key(
         }
         KeyCode::Char('5') => {
             app.group_mode = GroupMode::Files;
+            app.rebuild_rows();
+        }
+        KeyCode::Char('6') => {
+            app.group_mode = GroupMode::Review;
+            app.leave_code();
             app.rebuild_rows();
         }
         KeyCode::Char('n') => {
@@ -661,7 +696,7 @@ fn handle_key(
             } else if !app.is_waiting() {
                 app.leave_code();
                 app.select_row(0);
-                app.confirm_rerun = true;
+                app.confirm = Some(key.code);
                 app.status_toast = Some(format!(
                     "{} already answered. C again asks {} anew and replaces this.",
                     app.ai.as_ref().map_or("The AI", |ai| ai.backend.as_str()),
@@ -1016,6 +1051,7 @@ fn open_chat(app: &mut AppState) -> Option<ExternalAction> {
         line: app.cursor_file_line(),
         earlier: &app.questions_outside(session.as_deref()),
         ai: app.ai.as_ref(),
+        issue: app.review_issue(),
     };
     let draft = Some(app.ai_input.trim()).filter(|d| !d.is_empty()).map(str::to_string);
     Some(ExternalAction::OpenChat(Launch {

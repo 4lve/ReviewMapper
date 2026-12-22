@@ -362,7 +362,7 @@ fn hidden_lines(diff: &[DiffLine], separator: usize) -> Option<usize> {
 }
 
 /// Hard-wraps at the pane edge, indenting continuations past the line-number gutter.
-fn wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
+pub fn wrap(line: Line<'static>, width: usize) -> Vec<Line<'static>> {
     const GUTTER: usize = 10;
     let mut rows = Vec::new();
     let mut current: Vec<Span<'static>> = Vec::new();

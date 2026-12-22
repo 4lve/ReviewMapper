@@ -17,7 +17,7 @@ use crate::tui::story::{
     severity_color,
 };
 use crate::tui::state::{
-    AppState, CodeViewTarget, FocusPane, LinkChoice, MapRow, ModalState,
+    AppState, CodeViewTarget, FocusPane, GroupMode, LinkChoice, MapRow, ModalState,
 };
 
 pub(super) const COLOR_ACCENT: Color = Color::Rgb(122, 182, 255);
@@ -58,7 +58,9 @@ pub fn render(f: &mut Frame, state: &mut AppState) {
             outer[1]
         };
 
-        if state.concepts_pending() {
+        if state.group_mode == GroupMode::Review {
+            crate::tui::review::render(f, state, main_area);
+        } else if state.concepts_pending() {
             render_concepts_card(f, state, main_area);
         } else if state.zoom_code {
             render_code_pane(f, state, main_area);
@@ -221,7 +223,7 @@ fn map_rows(state: &AppState, width: usize) -> Vec<ListItem<'static>> {
                             .add_modifier(Modifier::BOLD),
                     ),
                 ];
-                let flags = state.ai.as_ref().and_then(|ai| ai.risk_flags.get(id));
+                let flags = state.flags.get(id);
                 let worst = flags.and_then(|f| f.iter().map(|f| f.severity).min());
                 let mark = worst
                     .map(severity_color)
@@ -616,6 +618,7 @@ fn render_ai_drawer(f: &mut Frame, state: &mut AppState, area: Rect) {
         .and_then(|id| state.map.item(id))
         .map(|i| i.name.as_str())
         .unwrap_or("none");
+    let focused_sym = if state.review_issue().is_some() { "this issue" } else { focused_sym };
 
     let mut lines: Vec<Line> = Vec::new();
     let mut latest = 0;
@@ -924,6 +927,12 @@ fn render_help_modal(f: &mut Frame, scroll: &mut usize) {
                 .add_modifier(Modifier::BOLD),
         )),
         Line::from("  C                   Open AI Concepts and ask the AI; twice to ask again"),
+        Line::from("  6                   AI Review: defects, why they got in, and fixes"),
+        Line::from("    Space / F         Choose what to fix (bug, or also its pattern) / start"),
+        Line::from("    a / T / x         Apply the fix / compile and test it / throw it away"),
+        Line::from("    d                 Not an issue; the next review will know"),
+        Line::from("    p / P             Keep an issue's pattern for later reviews / edit them"),
+        Line::from("    C                 Review again"),
         Line::from("  ?                   Ask about the line under the cursor"),
         Line::from("  A / F3              Continue the chat in the claude / agy app; you type next"),
         Line::from("  Z / F2 (or z in AI) Answers in full screen"),
@@ -1029,7 +1038,6 @@ fn count_wrapped_lines(lines: &[Line<'_>], width: usize) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tui::state::GroupMode;
     use crate::analyze::{AnalyzeOptions, analyze_diff};
     use crate::model::{DiffTarget, FileStatus, RawFileDiff, RawHunk};
     use ratatui::Terminal;
@@ -1210,6 +1218,108 @@ mod tests {
     }
 
     #[test]
+    fn the_review_tab_acts_only_on_a_fix_that_is_on_screen() {
+        use crate::ai::AsyncBridge;
+        use crate::ai::review::{Finding, Fix, Pattern, Review, Scope, Verdict};
+        use crate::tui::review::{ReviewPanel, Row, handle_key};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let map = analyze_diff(
+            DiffTarget {
+                repo_root: PathBuf::from("/nonexistent"),
+                spec: "HEAD".into(),
+                base_ref: None,
+                head_ref: None,
+                title: "test".into(),
+                description: None,
+                other_base: None,
+            },
+            &[],
+            &AnalyzeOptions {
+                scan_blast_radius: false,
+                max_blast_refs_per_item: 5,
+            },
+        );
+        let mut app = AppState::new(map, "claude".into());
+        app.group_mode = GroupMode::Review;
+        app.rebuild_rows();
+        let start = screen(&mut app, 120, 30).join("\n");
+        assert!(start.contains("claude hasn't reviewed this change yet"), "{start}");
+
+        let finding = |title: &str, verdict| Finding {
+            title: title.into(),
+            file: "src/a.rs".into(),
+            line: Some(7),
+            item: None,
+            severity: crate::model::RiskSeverity::High,
+            verdict,
+            problem: "A crash between the two writes loses the chunk.".into(),
+            cause: "The order lives in a comment.".into(),
+            pattern: Some(Pattern { rule: "Write, then publish".into(), example: "f(x);".into() }),
+            similar: Vec::new(),
+            fix: "Swap them.".into(),
+            origin: None,
+        };
+        let fix = Fix {
+            base: "a".into(),
+            tree: "b".into(),
+            patch: "diff --git a/src/a.rs b/src/a.rs\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -7 +7 @@\n-old();\n+swapped();\n".into(),
+            summary: "Swapped the writes.".into(),
+            issues: std::iter::once((0, Scope::Bug)).collect(),
+            checks: None,
+            applied: None,
+            branch: None,
+        };
+        app.review = ReviewPanel::new(Some(Review {
+            backend: "claude".into(),
+            findings: vec![
+                finding("Chunk lost on crash", Verdict::Confirmed),
+                finding("Second issue", Verdict::Likely),
+                finding("Not real", Verdict::Wrong),
+            ],
+            ..Review::default()
+        }));
+        let bridge = AsyncBridge::new(None);
+        let press = |app: &mut AppState, c: char| {
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            let confirmed = app.confirm.take() == Some(key.code);
+            assert!(handle_key(app, &bridge, key, confirmed).is_some());
+        };
+        let shown = screen(&mut app, 120, 40).join("\n");
+        for part in ["2 issues, 1 ruled out", "Why it got in", "Pattern that prevents it", "Space choose fix"] {
+            assert!(shown.contains(part), "no {part} in {shown}");
+        }
+
+        // Space: the bug, then its pattern too, then neither
+        press(&mut app, 'j');
+        for expected in [Some(Scope::Bug), Some(Scope::Pattern), None] {
+            press(&mut app, ' ');
+            assert_eq!(app.review.found.as_ref().unwrap().chosen.get(&1).copied(), expected);
+        }
+        press(&mut app, 'j');
+        press(&mut app, ' ');
+        assert!(app.review.found.as_ref().unwrap().chosen.is_empty());
+
+        app.review.found.as_mut().unwrap().fix = Some(fix);
+        app.review.select(Row::Issue(1));
+        press(&mut app, 'x');
+        assert_eq!(app.review.row(), Some(Row::Fix));
+        let shown = screen(&mut app, 120, 40).join("\n");
+        assert!(shown.contains("swapped();") && shown.contains("Not compiled or tested"), "{shown}");
+        press(&mut app, 'x');
+        assert!(app.review.found.as_ref().unwrap().fix.is_some());
+        press(&mut app, 'x');
+        assert!(app.review.found.as_ref().unwrap().fix.is_none());
+
+        // An issue stays fixed when the next fix is about another one
+        app.review.found.as_mut().unwrap().fixed.insert(0);
+        app.review.select(Row::Issue(0));
+        press(&mut app, ' ');
+        assert!(app.review.found.as_ref().unwrap().chosen.is_empty());
+        assert!(screen(&mut app, 120, 40).join("\n").contains("a.rs:7  fixed"));
+    }
+
+    #[test]
     fn ai_drawer_opens_a_long_answer_at_its_question() {
         let map = analyze_diff(
             DiffTarget {
@@ -1238,7 +1348,7 @@ mod tests {
         }
         answer.push_str("- Final bullet: END_SENTINEL");
         app.qa_history.push(crate::tui::state::QaEntry {
-            item_id: 0,
+            item_id: Some(0),
             item_label: "World".into(),
             question: "How does it work?".into(),
             answer,

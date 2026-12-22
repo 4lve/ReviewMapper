@@ -1,6 +1,7 @@
 mod ai;
 mod analyze;
 mod define;
+mod fix;
 mod flow;
 mod git;
 mod graph;

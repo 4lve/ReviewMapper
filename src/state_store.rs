@@ -3,8 +3,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::ai::review::Review;
 use crate::model::{AiEnrichment, ItemId, ReviewMap};
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -50,6 +52,76 @@ fn state_dir_path(repo_root: &Path) -> Option<PathBuf> {
 
 fn reviewed_file_path(repo_root: &Path) -> Option<PathBuf> {
     Some(state_dir_path(repo_root)?.join("reviewed.json"))
+}
+
+/// Patterns the reviewer kept, in a file they can edit.
+pub fn patterns_file_path(repo_root: &Path) -> Option<PathBuf> {
+    Some(state_dir_path(repo_root)?.join("patterns.md"))
+}
+
+pub fn load_patterns(repo_root: &Path) -> String {
+    let path = patterns_file_path(repo_root);
+    path.and_then(|p| fs::read_to_string(p).ok()).unwrap_or_default()
+}
+
+/// Adds a pattern to the end of the file.
+pub fn save_pattern(repo_root: &Path, entry: &str) -> Result<()> {
+    let path = patterns_file_path(repo_root).context("not a git repository")?;
+    let mut text = load_patterns(repo_root);
+    if text.is_empty() {
+        text.push_str("# Patterns that prevent bugs found in review\n");
+    }
+    text.push_str(&format!("\n{entry}"));
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&path, text).with_context(|| format!("can't write {}", path.display()))
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+struct PersistedReviews {
+    entries: Vec<ReviewEntry>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct ReviewEntry {
+    fingerprint: String,
+    review: Review,
+}
+
+fn reviews_file_path(repo_root: &Path) -> Option<PathBuf> {
+    Some(state_dir_path(repo_root)?.join("reviews.json"))
+}
+
+fn read_reviews(repo_root: &Path) -> PersistedReviews {
+    let path = reviews_file_path(repo_root);
+    let raw = path.and_then(|p| fs::read_to_string(p).ok());
+    raw.and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default()
+}
+
+/// The AI review of this exact diff, with what the reviewer decided about it.
+pub fn load_review(map: &ReviewMap) -> Option<Review> {
+    let fp = diff_fingerprint(map);
+    let entries = read_reviews(&map.target.repo_root).entries;
+    entries.into_iter().find(|e| e.fingerprint == fp).map(|e| e.review)
+}
+
+pub fn save_review(map: &ReviewMap, review: &Review) {
+    let Some(path) = reviews_file_path(&map.target.repo_root) else {
+        return;
+    };
+    let fp = diff_fingerprint(map);
+    let mut all = read_reviews(&map.target.repo_root);
+    all.entries.retain(|e| e.fingerprint != fp);
+    all.entries.push(ReviewEntry { fingerprint: fp, review: review.clone() });
+    let excess = all.entries.len().saturating_sub(20);
+    all.entries.drain(..excess);
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(&all) {
+        let _ = fs::write(path, json);
+    }
 }
 
 fn concepts_file_path(repo_root: &Path) -> Option<PathBuf> {

@@ -1,10 +1,11 @@
 use std::io::{Read, Write};
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
+use std::sync::Mutex;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 
 use crate::ai::{
@@ -17,6 +18,8 @@ use crate::model::{AiEnrichment, ReviewMap};
 
 const AI_CLUSTER_TIMEOUT: Duration = Duration::from_secs(300);
 const AI_QA_TIMEOUT: Duration = Duration::from_secs(180);
+/// Reading a large change closely, or fixing several issues, takes a while.
+const AI_WORK_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// Linux caps a single argument at 128 KiB.
 const MAX_ARGV_PROMPT: usize = 110 * 1024;
 
@@ -98,6 +101,24 @@ impl AiBackend for AgyBackend {
         )?;
         extract_qa_response(&stdout)
     }
+
+    fn investigate(&self, prompt: &str, schema: &str, cwd: &Path) -> Result<String> {
+        let args = ["--sandbox", "--disable-slash-commands", "--effort", "high"];
+        let output = ["--output-format", "json", "--json-schema", schema, "--print", prompt];
+        let args = [&args[..], &output].concat();
+        extract_structured_json(&run_cli("agy", &args, None, cwd, AI_WORK_TIMEOUT)?)
+    }
+
+    fn edit(&self, prompt: &str, cwd: &Path) -> Result<String> {
+        let args = ["--sandbox", "--mode", "accept-edits", "--disable-slash-commands"];
+        let output = ["--output-format", "json", "--print", prompt];
+        let args = [&args[..], &output].concat();
+        extract_text_response(&run_cli("agy", &args, None, cwd, AI_WORK_TIMEOUT)?)
+    }
+
+    fn prompt_room(&self) -> usize {
+        MAX_ARGV_PROMPT
+    }
 }
 
 /// Integration with Claude Code CLI (`claude -p --output-format json ...`).
@@ -169,11 +190,43 @@ impl AiBackend for ClaudeBackend {
         )?;
         extract_qa_response(&stdout)
     }
+
+    fn investigate(&self, prompt: &str, schema: &str, cwd: &Path) -> Result<String> {
+        let reading = [&CLAUDE_WORK[..], &["--permission-mode", "dontAsk"]].concat();
+        let tools = ["--tools", "Read,Grep,Glob", "--json-schema", schema];
+        let args = [&reading[..], &tools].concat();
+        extract_structured_json(&run_cli("claude", &args, Some(prompt), cwd, AI_WORK_TIMEOUT)?)
+    }
+
+    fn edit(&self, prompt: &str, cwd: &Path) -> Result<String> {
+        // Accepts edits inside `cwd` only, and there is no tool that runs anything
+        let args = ["--permission-mode", "acceptEdits", "--tools", "Read,Grep,Glob,Edit,Write"];
+        let args = [&CLAUDE_WORK[..], &args].concat();
+        extract_text_response(&run_cli("claude", &args, Some(prompt), cwd, AI_WORK_TIMEOUT)?)
+    }
+
+    fn prompt_room(&self) -> usize {
+        160 * 1024
+    }
 }
+
+/// Restricted mode keeps file access inside the directory and ignores settings that a reviewed
+/// change could bring along.
+const CLAUDE_WORK: [&str; 8] = [
+    "-p",
+    "--output-format",
+    "json",
+    "--no-session-persistence",
+    "--strict-mcp-config",
+    "--restricted",
+    "--allowedTools",
+    "Read,Grep,Glob",
+];
 
 fn question_background(map: &ReviewMap, question: &Question) -> Result<BackgroundDir> {
     let focus = Focus {
-        item: Some(question.item_id),
+        item: question.item_id,
+        issue: question.issue.as_ref(),
         line: question.line,
         earlier: &question.earlier,
         ai: question.ai.as_ref(),
@@ -192,10 +245,7 @@ fn clamp_argv_prompt(prompt: &str, max_bytes: usize) -> String {
     format!("{}\n... (truncated to fit CLI argument limit)", &prompt[..end])
 }
 
-/// Runs a CLI binary safely in `cwd`:
-/// - Optionally writes `stdin_data` on a dedicated thread (prevents >64KB pipe deadlocks)
-/// - Reads `stdout` and `stderr` concurrently
-/// - Enforces a hard timeout and kills the child process if it hangs
+/// Runs one of the AI commands in `cwd` and returns what it printed.
 fn run_cli(
     bin: &str,
     args: &[&str],
@@ -204,86 +254,95 @@ fn run_cli(
     timeout: Duration,
 ) -> Result<String> {
     let mut cmd = plan_command(bin);
-    cmd.args(args)
-        .current_dir(cwd)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    cmd.args(args).current_dir(cwd);
+    let out = capture(cmd, bin, stdin_data, timeout)?;
+    if !out.status.success() {
+        // Claude reports a used-up plan and the like on stdout, inside its JSON
+        if let Some(val) = parse_cli_json(&out.stdout) {
+            let entries = val.as_array().cloned().unwrap_or_else(|| vec![val]);
+            entries.iter().rev().try_for_each(check_envelope_error)?;
+        }
+        let detail = if !out.stderr.trim().is_empty() { out.stderr.trim() } else { out.stdout.trim() };
+        bail!("`{bin}` exited with {}: {}", out.status, detail);
+    }
+    Ok(out.stdout)
+}
 
-    if stdin_data.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
+pub struct Captured {
+    pub status: ExitStatus,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+/// Processes to stop when the reviewer quits, so none keeps using the plan or editing.
+static RUNNING: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+
+pub fn stop_running() {
+    let pids = RUNNING.lock().map(|mut p| std::mem::take(&mut *p)).unwrap_or_default();
+    for pid in pids {
+        let _ = Command::new("kill").arg(pid.to_string()).stderr(Stdio::null()).status();
+    }
+}
+
+/// Runs a command to its end:
+/// - Optionally writes `stdin_data` on a dedicated thread (prevents >64KB pipe deadlocks)
+/// - Reads `stdout` and `stderr` concurrently
+/// - Enforces a hard timeout and kills the child process if it hangs
+pub fn capture(
+    mut cmd: Command,
+    name: &str,
+    stdin_data: Option<&str>,
+    timeout: Duration,
+) -> Result<Captured> {
+    cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.stdin(if stdin_data.is_some() { Stdio::piped() } else { Stdio::null() });
+    let mut child = cmd.spawn().with_context(|| format!("failed to launch `{name}`"))?;
+    let pid = child.id();
+    if let Ok(mut running) = RUNNING.lock() {
+        running.push(pid);
     }
 
-    let mut child = cmd
-        .spawn()
-        .with_context(|| format!("failed to launch `{bin}`"))?;
-
-    let writer_handle = if let Some(data) = stdin_data {
-        let stdin_bytes = data.as_bytes().to_vec();
-        child.stdin.take().map(|mut stdin| {
-            thread::spawn(move || {
-                let _ = stdin.write_all(&stdin_bytes);
-            })
-        })
-    } else {
-        None
-    };
-
-    let stdout_handle = child.stdout.take().map(|mut out| {
+    let writer = stdin_data.zip(child.stdin.take()).map(|(data, mut stdin)| {
+        let bytes = data.as_bytes().to_vec();
         thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = out.read_to_end(&mut buf);
-            buf
+            let _ = stdin.write_all(&bytes);
         })
     });
-
-    let stderr_handle = child.stderr.take().map(|mut err| {
+    fn read_all(mut from: impl Read + Send + 'static) -> thread::JoinHandle<Vec<u8>> {
         thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = err.read_to_end(&mut buf);
+            let _ = from.read_to_end(&mut buf);
             buf
         })
-    });
+    }
+    let stdout = child.stdout.take().map(read_all);
+    let stderr = child.stderr.take().map(read_all);
 
     let start = Instant::now();
     let status = loop {
         match child.try_wait()? {
-            Some(st) => break st,
-            None => {
-                if start.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    bail!("`{bin}` timed out after {}s", timeout.as_secs());
-                }
-                thread::sleep(Duration::from_millis(50));
+            Some(status) => break Ok(status),
+            None if start.elapsed() >= timeout => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break Err(anyhow!("`{name}` timed out after {} min", timeout.as_secs() / 60));
             }
+            None => thread::sleep(Duration::from_millis(50)),
         }
     };
-
-    if let Some(h) = writer_handle {
-        let _ = h.join();
+    if let Ok(mut running) = RUNNING.lock() {
+        running.retain(|&p| p != pid);
     }
-    let stdout_bytes = stdout_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr_bytes = stderr_handle
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
+    let status = status?;
 
-    let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
-    let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
-
-    if !status.success() {
-        let detail = if !stderr.trim().is_empty() {
-            stderr.trim()
-        } else {
-            stdout.trim()
-        };
-        bail!("`{bin}` exited with {}: {}", status, detail);
+    if let Some(writer) = writer {
+        let _ = writer.join();
     }
-
-    Ok(stdout)
+    let text = |handle: Option<thread::JoinHandle<Vec<u8>>>| {
+        let bytes = handle.and_then(|h| h.join().ok()).unwrap_or_default();
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    Ok(Captured { status, stdout: text(stdout), stderr: text(stderr) })
 }
 
 /// Parses the top-level JSON value from CLI stdout, tolerating leading warning lines

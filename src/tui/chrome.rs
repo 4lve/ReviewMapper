@@ -9,6 +9,7 @@ use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Clear, Paragraph, Wrap};
 
+use crate::tui::review;
 use crate::tui::state::{
     AiRun, AppState, CodeViewTarget, FocusPane, GroupMode, MapRow, ModalState, ViewOption,
 };
@@ -29,7 +30,7 @@ fn pill(text: &str, color: Color) -> Span<'static> {
 }
 
 /// A key and what it does, the same everywhere: the key bright, the rest muted.
-fn hint(key: &str, what: &str) -> [Span<'static>; 2] {
+pub fn hint(key: &str, what: &str) -> [Span<'static>; 2] {
     [
         Span::styled(key.to_string(), fg(COLOR_ACCENT).add_modifier(Modifier::BOLD)),
         Span::styled(format!(" {what}"), fg(COLOR_MUTED)),
@@ -133,13 +134,30 @@ fn tabs_line(state: &AppState, width: usize) -> Line<'static> {
     split_line(left, status, width)
 }
 
-fn elapsed(started: std::time::Instant) -> String {
+pub fn elapsed(started: std::time::Instant) -> String {
     let secs = started.elapsed().as_secs();
     format!("{}:{:02}", secs / 60, secs % 60)
 }
 
 fn ai_status(state: &AppState) -> Vec<Span<'static>> {
     let name = &state.ai_backend_name;
+    if let Some(work) = review::work_text(state) {
+        return vec![pill(&work, COLOR_YELLOW)];
+    }
+    if state.group_mode == GroupMode::Review {
+        return match &state.review.found {
+            _ if name == "none" => vec![Span::styled("AI off", fg(COLOR_MUTED))],
+            Some(found) => {
+                let text = format!("✓ {}: {}", found.backend, count(found.open_count(), "issue"));
+                vec![Span::styled(text, fg(COLOR_GREEN))]
+            }
+            None => {
+                let mut spans = vec![Span::styled("not reviewed  ", fg(COLOR_MUTED))];
+                spans.extend(hint("C", &format!("ask {name}")));
+                spans
+            }
+        };
+    }
     match (&state.ai_run, &state.ai) {
         (AiRun::Running(started), _) => {
             vec![pill(&format!("{name} is working {}", elapsed(*started)), COLOR_YELLOW)]
@@ -175,6 +193,11 @@ pub fn count(n: usize, what: &str) -> String {
 /// Whether everything or only the key changes are shown, then what is filtered out of that.
 fn shown_line(state: &AppState, width: usize) -> Line<'static> {
     let right = hint("v", "all view options").to_vec();
+    if state.group_mode == GroupMode::Review {
+        let mut left = vec![Span::styled(format!(" {}", review::summary(state)), fg(COLOR_MUTED))];
+        fit(&mut left, width.saturating_sub(width_of(&right) + 2));
+        return split_line(left, right, width);
+    }
     let fits = |left: &Vec<Span>| width_of(left) + width_of(&right) + 2 <= width;
     let left = [shown_spans(state, true), shown_spans(state, false)].into_iter().find(fits);
     let left = left.unwrap_or_else(|| {
@@ -260,7 +283,7 @@ pub fn render_footer(f: &mut Frame, state: &AppState, area: Rect) {
     f.render_widget(Paragraph::new(split_line(left, right, width)), area);
 }
 
-type Keys = Vec<(&'static str, String)>;
+pub type Keys = Vec<(&'static str, String)>;
 
 /// The pane or popup that gets the keys, and the ones worth knowing there, best first.
 fn place_and_keys(state: &AppState) -> (String, Color, Keys) {
@@ -330,6 +353,9 @@ fn place_and_keys(state: &AppState) -> (String, Color, Keys) {
         ];
         return (format!("ANSWERS from {ai}"), COLOR_PURPLE, keys(&list));
     }
+    if state.group_mode == GroupMode::Review {
+        return review::keys(state);
+    }
     if state.concepts_pending() {
         let list: &[(&str, &str)] = match state.ai_run {
             AiRun::Running(_) => &[("1", "keep reading in Flow")],
@@ -388,14 +414,6 @@ fn place_and_keys(state: &AppState) -> (String, Color, Keys) {
 
 /// The Concepts tab before the AI has answered.
 pub fn render_concepts_card(f: &mut Frame, state: &AppState, area: Rect) {
-    let block = Block::default()
-        .title(" AI Concepts: the change grouped by idea ")
-        .borders(Borders::ALL)
-        .border_type(BorderType::Double)
-        .border_style(fg(COLOR_ACCENT));
-    let inner = block.inner(area);
-    f.render_widget(block, area);
-
     let name = &state.ai_backend_name;
     let heading = |text: String, color| Line::from(Span::styled(text, fg(color).bold()));
     let text = |text: &str| Line::from(Span::styled(text.to_string(), fg(Color::White)));
@@ -456,7 +474,19 @@ pub fn render_concepts_card(f: &mut Frame, state: &AppState, area: Rect) {
         }
     }
 
-    let width = inner.width.saturating_sub(4).min(76);
+    card(f, " AI Concepts: the change grouped by idea ", lines, area);
+}
+
+/// A tab with nothing to show yet, saying what it's for and how to start it.
+pub fn card(f: &mut Frame, title: &'static str, lines: Vec<Line<'static>>, area: Rect) {
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(BorderType::Double)
+        .border_style(fg(COLOR_ACCENT));
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+    let width = inner.width.saturating_sub(4).min(78);
     let [_, card, _] = Layout::horizontal([
         Constraint::Fill(1),
         Constraint::Length(width),

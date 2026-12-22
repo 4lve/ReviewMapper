@@ -13,6 +13,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 
+use crate::ai::review::Finding;
 use crate::ai::{Question, numbered_diff};
 use crate::model::{AiEnrichment, DiffLineKind, ItemId, ReviewMap};
 
@@ -24,6 +25,8 @@ pub struct Focus<'a> {
     /// Questions and answers the conversation doesn't hold itself, oldest first.
     pub earlier: &'a [(String, String)],
     pub ai: Option<&'a AiEnrichment>,
+    /// The issue being read in the AI review.
+    pub issue: Option<&'a Finding>,
 }
 
 /// The background for a conversation. `in_app` answers are drawn by the TUI and can't change files.
@@ -58,6 +61,22 @@ pub fn background(map: &ReviewMap, focus: &Focus, in_app: bool) -> String {
             data.push_str(&format!("- {}: {}\n", concept.title, concept.intent));
         }
     }
+    if let Some(issue) = focus.issue {
+        data.push_str(&format!(
+            "\nThe reviewer is reading this issue from an AI review, which may be wrong:\n{} at {}\n{}\n",
+            issue.title,
+            issue.place(),
+            issue.problem
+        ));
+        for (what, text) in [("Why it got in", &issue.cause), ("Suggested fix", &issue.fix)] {
+            if !text.is_empty() {
+                data.push_str(&format!("{what}: {text}\n"));
+            }
+        }
+        if let Some(pattern) = &issue.pattern {
+            data.push_str(&format!("Suggested pattern: {}\n{}\n", pattern.rule, pattern.example));
+        }
+    }
     if let Some(id) = focus.item.filter(|&id| map.item(id).is_some()) {
         data.push_str("\nThe reviewer is looking at:\n");
         data.push_str(&describe(map, id));
@@ -86,7 +105,10 @@ pub fn background(map: &ReviewMap, focus: &Focus, in_app: bool) -> String {
 
 /// The question as it appears in the conversation, with the place "this" refers to.
 pub fn message(map: &ReviewMap, question: &Question) -> String {
-    let Some(item) = map.item(question.item_id) else {
+    if let Some(issue) = &question.issue {
+        return format!("[issue \"{}\" at {}]\n{}", issue.title, issue.place(), question.text);
+    }
+    let Some(item) = question.item_id.and_then(|id| map.item(id)) else {
         return question.text.clone();
     };
     let line = question.line.unwrap_or(item.start_line());

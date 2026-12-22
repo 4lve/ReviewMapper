@@ -2,17 +2,20 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 
+use crossterm::event::KeyCode;
 use ratatui::widgets::ListState;
 
+use crate::ai::review::Finding;
 use crate::define::{Definition, definitions_on_line};
 use crate::git::read_file_at_target;
 use crate::model::{
     AiConcept, AiEnrichment, BlastRadiusRef, DiffLineKind, FlowStep, ImpactCategory, ItemId, ReviewMap,
-    StoryKind,
+    RiskFlag, StoryKind,
 };
 use crate::flow::{group_constants, keep_steps};
 use crate::outline::tree_prefixes_for;
-use crate::state_store::{load_cached_concepts, load_reviewed_items, save_reviewed_items};
+use crate::state_store::{load_cached_concepts, load_review, load_reviewed_items, save_reviewed_items};
+use crate::tui::review::{ReviewPanel, all_flags};
 use crate::tui::doc::{Doc, DocLine, DocOptions, DocRow, LinkIndex, diff_of};
 use crate::tui::ui::truncate_str;
 
@@ -24,6 +27,8 @@ pub enum GroupMode {
     Concepts,
     Crate,
     Files,
+    /// Not an order of the change but the AI's issues with it (`tui::review`).
+    Review,
 }
 
 impl GroupMode {
@@ -34,6 +39,7 @@ impl GroupMode {
             GroupMode::Concepts => '3',
             GroupMode::Crate => '4',
             GroupMode::Files => '5',
+            GroupMode::Review => '6',
         }
     }
 
@@ -44,6 +50,7 @@ impl GroupMode {
             GroupMode::Concepts => "AI Concepts",
             GroupMode::Crate => "Crate",
             GroupMode::Files => "Files",
+            GroupMode::Review => "AI Review",
         }
     }
 
@@ -55,16 +62,18 @@ impl GroupMode {
             GroupMode::Concepts => "by idea",
             GroupMode::Crate => "by crate",
             GroupMode::Files => "by file",
+            GroupMode::Review => "issues in it, their causes and fixes",
         }
     }
 
-    pub fn all() -> [GroupMode; 5] {
+    pub fn all() -> [GroupMode; 6] {
         [
             GroupMode::Flow,
             GroupMode::Impact,
             GroupMode::Concepts,
             GroupMode::Crate,
             GroupMode::Files,
+            GroupMode::Review,
         ]
     }
 }
@@ -129,12 +138,13 @@ pub enum ViewOption {
 }
 
 impl ViewOption {
-    pub const ALL: [ViewOption; 15] = [
+    pub const ALL: [ViewOption; 16] = [
         ViewOption::Tab(GroupMode::Flow),
         ViewOption::Tab(GroupMode::Impact),
         ViewOption::Tab(GroupMode::Concepts),
         ViewOption::Tab(GroupMode::Crate),
         ViewOption::Tab(GroupMode::Files),
+        ViewOption::Tab(GroupMode::Review),
         ViewOption::Everything,
         ViewOption::KeyChanges,
         ViewOption::Unreviewed,
@@ -208,6 +218,10 @@ impl ViewOption {
             ViewOption::WholeFunctions => "Whole functions".into(),
             ViewOption::Wrap => "Wrap long lines".into(),
             ViewOption::FullWidth => "Full width".into(),
+            ViewOption::AskAi if state.group_mode == GroupMode::Review => {
+                let again = if state.review.found.is_some() { " again" } else { "" };
+                format!("Review{again}")
+            }
             ViewOption::AskAi if state.ai.is_some() => "Ask again".into(),
             ViewOption::AskAi => format!("Ask {}", state.ai_backend_name),
         }
@@ -235,6 +249,9 @@ impl ViewOption {
             ViewOption::Wrap => "instead of panning with h and l".into(),
             ViewOption::FullWidth => "hides the outline".into(),
             ViewOption::AskAi if state.ai_backend_name == "none" => "no AI available".into(),
+            ViewOption::AskAi if state.group_mode == GroupMode::Review => {
+                format!("{} looks for defects, their causes and fixes", state.ai_backend_name)
+            }
             ViewOption::AskAi if matches!(state.ai_run, AiRun::Running(_)) => {
                 "working on it".into()
             }
@@ -291,7 +308,7 @@ pub enum LinkChoice {
 #[derive(Debug, Clone)]
 pub struct QaEntry {
     #[allow(dead_code)]
-    pub item_id: ItemId,
+    pub item_id: Option<ItemId>,
     pub item_label: String,
     pub question: String,
     pub answer: String,
@@ -357,8 +374,11 @@ pub struct AppState {
     pub ai: Option<AiEnrichment>,
     pub ai_backend_name: String,
     pub ai_run: AiRun,
-    /// `C` was pressed with an answer already there; the next `C` asks again.
-    pub confirm_rerun: bool,
+    /// A key that throws something away was pressed; pressing it again means it.
+    pub confirm: Option<KeyCode>,
+    pub review: ReviewPanel,
+    /// The AI's flags and the review's open issues, as shown in the code.
+    pub flags: HashMap<ItemId, Vec<RiskFlag>>,
     pub concept_focus: Option<usize>,
 
     pub group_mode: GroupMode,
@@ -428,6 +448,7 @@ impl AppState {
     pub fn new(map: ReviewMap, ai_backend_name: String) -> Self {
         let reviewed = load_reviewed_items(&map);
         let cached_ai = load_cached_concepts(&map);
+        let review = ReviewPanel::new(load_review(&map));
         let mut collapsed_groups = HashSet::new();
 
         // Skimmable stories start closed; on big changes the outline starts as a list of stories
@@ -468,7 +489,9 @@ impl AppState {
             ai: cached_ai,
             ai_backend_name,
             ai_run: AiRun::Idle,
-            confirm_rerun: false,
+            confirm: None,
+            review,
+            flags: HashMap::new(),
             concept_focus: None,
             group_mode: GroupMode::Flow,
             focus: FocusPane::Map,
@@ -517,12 +540,27 @@ impl AppState {
             dirty: true,
         };
 
+        state.flags = all_flags(&state);
         state.rebuild_rows();
         state.select_row(0);
         state
     }
 
+    /// Shows what the AI flags now in the code.
+    pub fn refresh_flags(&mut self) {
+        self.flags = all_flags(self);
+        if self.group_mode != GroupMode::Review
+            && matches!(self.code_view, Some(CodeViewTarget::Story))
+        {
+            self.rebuild_doc();
+        }
+        self.dirty = true;
+    }
+
     pub fn current_item_id(&self) -> Option<ItemId> {
+        if self.group_mode == GroupMode::Review {
+            return self.review.issue().and_then(|f| f.item);
+        }
         if self.focus == FocusPane::Map {
             if let Some(id) = self.selected_map_item_id() {
                 return Some(id);
@@ -612,6 +650,16 @@ impl AppState {
         matches!(self.ai_run, AiRun::Running(_))
     }
 
+    /// The issue the reviewer is reading, if the review tab is open.
+    pub fn review_issue(&self) -> Option<&Finding> {
+        self.review.issue().filter(|_| self.group_mode == GroupMode::Review)
+    }
+
+    /// Something shows how long it has been running.
+    pub fn is_ticking(&self) -> bool {
+        self.is_waiting() || self.review.is_busy()
+    }
+
     /// What narrows the view besides `s`: the key that turns it off, and what it does.
     pub fn active_filters(&self) -> Vec<(&'static str, String)> {
         let mut filters = Vec::new();
@@ -643,9 +691,12 @@ impl AppState {
         let filtered =
             self.unreviewed_only || self.hazards_only || self.hide_tests || self.hide_noise;
         let external = matches!(self.code_view, Some(CodeViewTarget::ExternalCaller { .. }));
+        // The review tab doesn't show what filters hide
+        let code = self.group_mode != GroupMode::Review;
         let steps = [
             (self.ai_drawer_open && self.zoom_ai_drawer, EscStep::AiFullScreen),
             (self.ai_drawer_open, EscStep::AiDrawer),
+            (!code && self.zoom_code, EscStep::FullWidth),
             // Before the zoom, which was there when this code was opened
             (external, EscStep::UnchangedCode),
             (self.zoom_code, EscStep::FullWidth),
@@ -654,7 +705,8 @@ impl AppState {
             (self.subgraph_focus.is_some(), EscStep::Neighbors),
             (filtered, EscStep::Filters),
         ];
-        steps.into_iter().find(|(applies, _)| *applies).map(|(_, step)| step)
+        let undoable = |step| code || matches!(step, EscStep::AiFullScreen | EscStep::AiDrawer | EscStep::FullWidth);
+        steps.into_iter().find(|(applies, step)| *applies && undoable(*step)).map(|(_, step)| step)
     }
 
     /// Undoes one thing, the one the footer names.
@@ -698,6 +750,7 @@ impl AppState {
     /// Takes in the AI's answer without moving the reader.
     pub fn ai_answered(&mut self, answer: AiEnrichment) {
         self.ai = Some(answer);
+        self.flags = all_flags(self);
         self.ai_run = AiRun::Idle;
         self.concept_focus = None;
         let was_key_only = self.key_only;
@@ -822,11 +875,7 @@ impl AppState {
                 }
                 if self.hazards_only {
                     let has_static = !item.hazards.is_empty();
-                    let has_ai = self
-                        .ai
-                        .as_ref()
-                        .map(|a| a.risk_flags.contains_key(&id))
-                        .unwrap_or(false);
+                    let has_ai = self.flags.contains_key(&id);
                     if !has_static && !has_ai {
                         return false;
                     }
@@ -852,6 +901,8 @@ impl AppState {
         let mut rows = Vec::new();
 
         match self.group_mode {
+            // Has its own list
+            GroupMode::Review => {}
             GroupMode::Impact => {
                 for cat in ImpactCategory::all() {
                     let ids: Vec<ItemId> = visible_ids
@@ -1031,9 +1082,7 @@ impl AppState {
         if *key == self.doc_key {
             return;
         }
-        let no_flags = HashMap::new();
         let no_key = HashMap::new();
-        let flags = self.ai.as_ref().map_or(&no_flags, |ai| &ai.risk_flags);
         self.doc = Doc::build(
             &self.map,
             steps,
@@ -1043,7 +1092,7 @@ impl AppState {
                 full: self.expand_full_symbol,
                 reviewed: &self.reviewed,
                 folds: &self.folds,
-                flags,
+                flags: &self.flags,
                 key: self.ai.as_ref().map_or(&no_key, |ai| &ai.key_steps),
             },
         );
@@ -1829,7 +1878,28 @@ impl AppState {
 
     /// File line under the cursor in the new version (old version for removed lines).
     pub fn cursor_file_line(&self) -> Option<usize> {
+        if self.group_mode == GroupMode::Review {
+            return self.review.issue().and_then(|f| f.line);
+        }
         self.file_line_of(self.cursor)
+    }
+
+    /// Puts the cursor on a line of an item shown in the document, opening it if it's folded.
+    pub fn cursor_to_line(&mut self, item: ItemId, line: usize) {
+        let host = self.host_of(item).unwrap_or(item);
+        let folded = |r: &DocRow| r.step == Some(host) && matches!(r.line, DocLine::Folded(_));
+        if self.doc.rows.iter().any(folded) {
+            self.folds.insert(host, false);
+            self.rebuild_doc();
+        }
+        let shown = |i: &usize| {
+            self.doc.rows[*i].step == Some(host) && self.file_line_of(*i).is_some_and(|n| n >= line)
+        };
+        if let Some(row) = (0..self.doc.rows.len()).find(shown) {
+            self.cursor = row;
+            self.code_scroll = row.saturating_sub(self.code_height / 3);
+            self.dirty = true;
+        }
     }
 
     fn file_line_of(&self, row: usize) -> Option<usize> {

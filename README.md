@@ -23,7 +23,7 @@ review-mapper 1033 --dump --code # print the stories instead of opening the TUI
 | --- | --- |
 | `v` | every view state in one panel, and how to switch it |
 | `Esc` | undo one thing; the footer says which |
-| `1`–`5` | Flow, Impact, AI Concepts, Crate, Files |
+| `1`–`6` | Flow, Impact, AI Concepts, Crate, Files, AI Review |
 | `j`/`k`, `J`/`K`, `{`/`}` | next line, step, story |
 | `Enter` on code | definitions of every name on that line, changed or not |
 | `Enter` on a heading | fold or unfold the step |
@@ -56,6 +56,37 @@ Optional, through the `claude` CLI (or `agy` if `claude` isn't installed), and o
   Results are cached per diff; `C` twice asks again.
 - `?` asks about the line under the cursor. `A` opens the same conversation in the CLI itself: it
   knows what you're looking at and what you asked before, and waits for you to type.
+
+### AI Review
+
+Tab `6` has the AI look for defects itself. `Enter` starts it; expect a few minutes, more on a large
+change. One pass finds issues, reading the code around the change too. A second one, which only gets
+the claims, tries to disprove each of them and looks at the history of the lines. For every issue
+you see the code, what goes wrong and when, why it got in, a pattern that would have kept it out,
+and other places with the same trap. What was ruled out stays at the end of the list, with the
+reason. It won't find everything, so it adds to your own reading rather than replacing it.
+
+| Key | |
+| --- | --- |
+| `Enter`, `o` | go to the issue's code, open it in `$EDITOR` |
+| `Space` | choose an issue: fix the bug, fix it and bring in the pattern, or leave it |
+| `F` | fix what's chosen, or the selected issue |
+| `T` | compile the fixed code and run the tests of the crates it touches |
+| `a`, `x` | apply the fix, throw it away |
+| `d` | not an issue; the next review is told so |
+| `p`, `P` | keep the issue's pattern, edit the kept ones |
+
+Fixes are made in a copy of the code, so nothing changes until you have read the diff and press `a`.
+Then the fix goes into your working tree, uncommitted, if the reviewed version is checked out.
+Otherwise it becomes a commit on a `review-fixes/…` branch. Nothing is ever pushed.
+
+The AI has no shell, neither when reviewing nor when fixing. `T` is what compiles and runs code, with
+the repository's `target` directory (cargo only). Tests that fail are run again alone and on the code
+before the fix, so you see which ones the fix broke.
+
+Kept patterns are in `.git/review-mapper/patterns.md`. Later reviews and fixes in this repository go by
+them. Copy the ones that prove themselves into `CLAUDE.md` or `AGENTS.md`, so agents writing the code
+see them as well.
 
 `claude` runs on your Claude plan's included usage: the tool ignores API keys in the environment and
 turns fast mode off, since those bill separately.

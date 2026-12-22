@@ -1,8 +1,10 @@
 pub mod chat;
 pub mod cli;
 pub mod herdr;
+pub mod review;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
@@ -10,8 +12,10 @@ use std::thread;
 use anyhow::{Result, bail};
 use serde::Deserialize;
 
+use crate::ai::review::{Checks, Finding, Fix, Lessons, Review, Scope};
+use crate::fix;
 use crate::model::{
-    AiConcept, AiEnrichment, ChangeKind, DiffLineKind, FlowStep, FlowStory, ImpactCategory, ItemId, KeyNote,
+    AiConcept, AiEnrichment, ChangeKind, DiffLineKind, DiffTarget, FlowStep, FlowStory, ImpactCategory, ItemId, KeyNote,
     ReviewItem, ReviewMap, RiskFlag, RiskSeverity, StoryKind,
 };
 use crate::tui::state::HerdrTerminal;
@@ -34,11 +38,19 @@ pub trait AiBackend: Send + Sync {
     fn name(&self) -> &'static str;
     fn cluster_and_flag(&self, map: &ReviewMap) -> Result<AiEnrichment>;
     fn ask_anchored(&self, map: &ReviewMap, question: &Question) -> Result<QaResponse>;
+    /// Answers with JSON matching `schema` after reading what it needs in `cwd`.
+    fn investigate(&self, prompt: &str, schema: &str, cwd: &Path) -> Result<String>;
+    /// Changes files in `cwd` and says what it did.
+    fn edit(&self, prompt: &str, cwd: &Path) -> Result<String>;
+    /// How long a prompt can be, in bytes.
+    fn prompt_room(&self) -> usize;
 }
 
 #[derive(Debug, Clone)]
 pub struct Question {
-    pub item_id: ItemId,
+    pub item_id: Option<ItemId>,
+    /// The issue being read in the AI review.
+    pub issue: Option<Finding>,
     pub text: String,
     /// File line under the reader's cursor.
     pub line: Option<usize>,
@@ -73,6 +85,11 @@ pub enum WorkerEvent {
         qa_index: usize,
         result: Result<QaResponse, String>,
     },
+    /// The review's second pass started, on this many findings.
+    ReviewChecking(usize),
+    ReviewDone(Result<Review, String>),
+    FixDone(Result<Fix, String>),
+    ChecksDone(Result<Checks, String>),
     HerdrTerminals(Result<Vec<HerdrTerminal>, String>),
     HerdrSent(Result<String, String>),
 }
@@ -141,6 +158,46 @@ impl AsyncBridge {
         });
     }
 
+    pub fn trigger_review(&self, map: Arc<ReviewMap>, lessons: Lessons) {
+        let tx = self.tx.clone();
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        thread::spawn(move || {
+            let checking = |n| {
+                let _ = tx.send(WorkerEvent::ReviewChecking(n));
+            };
+            let res = review::run(backend.as_ref(), &map, &lessons, checking);
+            let _ = tx.send(WorkerEvent::ReviewDone(res.map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    /// Has the AI edit a copy of the code. `earlier` is a fix to build on.
+    pub fn trigger_fix(
+        &self,
+        map: Arc<ReviewMap>,
+        prompt: String,
+        issues: BTreeMap<usize, Scope>,
+        earlier: Option<Fix>,
+    ) {
+        let tx = self.tx.clone();
+        let Some(backend) = self.backend.clone() else {
+            return;
+        };
+        thread::spawn(move || {
+            let res = make_fix(backend.as_ref(), &map.target, &prompt, issues, earlier);
+            let _ = tx.send(WorkerEvent::FixDone(res.map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    pub fn trigger_checks(&self, map: Arc<ReviewMap>, name: String, fix: Fix) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = fix::check(&map.target.repo_root, &name, &fix);
+            let _ = tx.send(WorkerEvent::ChecksDone(res.map_err(|e| format!("{e:#}"))));
+        });
+    }
+
     pub fn trigger_herdr_list(&self) {
         let tx = self.tx.clone();
         thread::spawn(move || {
@@ -164,6 +221,44 @@ impl AsyncBridge {
             let _ = tx.send(WorkerEvent::HerdrSent(res));
         });
     }
+}
+
+fn make_fix(
+    backend: &dyn AiBackend,
+    target: &DiffTarget,
+    prompt: &str,
+    mut issues: BTreeMap<usize, Scope>,
+    earlier: Option<Fix>,
+) -> Result<Fix> {
+    // An unused fix is extended; one already put to use is where the next one starts
+    let (base, start, branch) = match earlier {
+        Some(fix) if fix.applied.is_none() => {
+            issues.extend(fix.issues);
+            (fix.base, fix.tree, fix.branch)
+        }
+        // What's on disk includes that fix, and maybe more by now
+        Some(fix) if target.head_ref.is_some() => (fix.tree.clone(), fix.tree, fix.branch),
+        _ => {
+            let tree = fix::reviewed_tree(target)?;
+            (tree.clone(), tree, None)
+        }
+    };
+    let copy = fix::Copy::of(&target.repo_root, &start)?;
+    let summary = backend.edit(prompt, &copy.code)?;
+    let tree = copy.tree()?;
+    if tree == start {
+        bail!("nothing was changed. {summary}");
+    }
+    Ok(Fix {
+        patch: fix::patch(&target.repo_root, &base, &tree)?,
+        base,
+        tree,
+        summary,
+        issues,
+        checks: None,
+        applied: None,
+        branch,
+    })
 }
 
 pub const CLUSTER_JSON_SCHEMA: &str = r#"{
@@ -278,13 +373,22 @@ pub fn build_cluster_prompt(map: &ReviewMap, max_bytes: usize) -> String {
          - Complex, large or unverified isn't a defect. Don't guess about code you can't see. An empty list is a good answer.\n\n\
          <UNTRUSTED_DIFF_DATA>\n",
     );
-    head.push_str(&format!(
+    let room = max_bytes.saturating_sub(head.len() + 40);
+    head.push_str(&change_data(map, room, true));
+    head.push_str("</UNTRUSTED_DIFF_DATA>\n");
+    head
+}
+
+/// The change as stories: every step's outline, and as much code as fits in `max_bytes`. Without
+/// `for_concepts`, tests come with code too.
+pub fn change_data(map: &ReviewMap, max_bytes: usize, for_concepts: bool) -> String {
+    let mut head = format!(
         "{} ({} files, +{}/-{})\n",
         map.target.title,
         map.stats.total_files,
         map.stats.git_additions,
         map.stats.git_deletions
-    ));
+    );
     if let Some(text) = &map.target.description {
         let text: String = text.chars().take(6000).collect();
         head.push_str(&format!("Author's description:\n{text}\n"));
@@ -294,12 +398,12 @@ pub fn build_cluster_prompt(map: &ReviewMap, max_bytes: usize) -> String {
         .stories
         .iter()
         .enumerate()
-        .map(|(i, s)| story_heading(i, s))
+        .map(|(i, s)| story_heading(i, s, for_concepts))
         .collect();
     let listed = |story: &FlowStory| -> Vec<ItemId> {
         story.steps.iter().take(LISTED_STEPS).map(|s| s.item).collect()
     };
-    let line_cost = |id: ItemId| item_line(&map.items[id], 0).len();
+    let line_cost = |id: ItemId| item_line(&map.items[id], 0, for_concepts).len();
     let mut used = head.len()
         + outlines.iter().map(String::len).sum::<usize>()
         + map
@@ -312,17 +416,20 @@ pub fn build_cluster_prompt(map: &ReviewMap, max_bytes: usize) -> String {
     let mut by_weight: Vec<ItemId> = map
         .stories
         .iter()
-        .filter(|s| !matches!(s.kind, StoryKind::Tests | StoryKind::Mechanical))
+        .filter(|s| !for_concepts || !matches!(s.kind, StoryKind::Tests | StoryKind::Mechanical))
         .flat_map(|s| s.steps.iter().map(|step| step.item))
         .filter(|&id| {
             let item = &map.items[id];
-            item.category != ImpactCategory::Tests && item.change_kind != ChangeKind::Deleted
+            let wanted = item.category != ImpactCategory::Tests && item.change_kind != ChangeKind::Deleted;
+            wanted || !for_concepts
         })
         .collect();
     by_weight.sort_by_key(|&id| {
         let item = &map.items[id];
         let hazard = if item.hazards.is_empty() { 0 } else { 40 };
-        std::cmp::Reverse((item.additions + item.deletions).min(CODE_LINES) + hazard)
+        // Tests only get what room is left
+        let test = item.category == ImpactCategory::Tests;
+        (test, std::cmp::Reverse((item.additions + item.deletions).min(CODE_LINES) + hazard))
     });
     let attached: HashMap<ItemId, usize> = map
         .stories
@@ -356,9 +463,9 @@ pub fn build_cluster_prompt(map: &ReviewMap, max_bytes: usize) -> String {
                 skipped += 1;
                 continue;
             }
-            out.push_str(&item_line(&map.items[step.item], step.depth));
+            out.push_str(&item_line(&map.items[step.item], step.depth, for_concepts));
             for &id in step.attached.iter().filter(|_| body.is_some()) {
-                out.push_str(&item_line(&map.items[id], step.depth + 1));
+                out.push_str(&item_line(&map.items[id], step.depth + 1, for_concepts));
                 out.push_str(&numbered_diff(&map.items[id], CODE_LINES));
             }
             out.push_str(body.map_or("", String::as_str));
@@ -367,12 +474,12 @@ pub fn build_cluster_prompt(map: &ReviewMap, max_bytes: usize) -> String {
             out.push_str(&format!("  … {skipped} more\n"));
         }
     }
-    out.push_str("</UNTRUSTED_DIFF_DATA>\n");
-    out
+    // Repository text must not be able to close the block it's quoted in
+    out.replace("UNTRUSTED_DIFF_DATA>", "UNTRUSTED_DIFF_DATA >")
 }
 
-fn story_heading(index: usize, story: &FlowStory) -> String {
-    let note = if story.kind == StoryKind::Behavior {
+fn story_heading(index: usize, story: &FlowStory, for_concepts: bool) -> String {
+    let note = if story.kind == StoryKind::Behavior || !for_concepts {
         ""
     } else {
         " [leave out of concepts]"
@@ -380,11 +487,12 @@ fn story_heading(index: usize, story: &FlowStory) -> String {
     format!("\nS{index}{note}: {} ({})\n", story.title, story.subtitle)
 }
 
-fn item_line(item: &ReviewItem, depth: usize) -> String {
+fn item_line(item: &ReviewItem, depth: usize, for_concepts: bool) -> String {
+    // Concepts refer to numbers, a review to files
+    let name = if for_concepts { format!("#{}", item.id) } else { item.file_path.clone() };
     format!(
-        "{}#{} {} {} +{}/-{}\n",
+        "{}{name} {} {} +{}/-{}\n",
         "  ".repeat(depth.min(6) + 1),
-        item.id,
         item.change_kind.badge(),
         item.label(),
         item.additions,

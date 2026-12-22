@@ -7,6 +7,7 @@ use std::process::{Command, Stdio};
 
 use anyhow::{Context, Result, bail};
 
+use crate::ai::review::Origin;
 use crate::model::{DiffTarget, OtherBase, FileStatus, RawFileDiff, RawHunk};
 
 /// Empty git tree SHA used when diffing root commits or unborn HEADs.
@@ -147,6 +148,54 @@ pub fn reviewed_checkout(target: &DiffTarget) -> Result<PathBuf> {
         let _ = fs::remove_dir_all(&partial);
     }
     Ok(dir)
+}
+
+/// The commits under review with their messages, oldest first.
+pub fn commits_in(target: &DiffTarget, max_chars: usize) -> String {
+    let (Some(base), Some(head)) = (&target.base_ref, &target.head_ref) else {
+        return String::new();
+    };
+    if head == ":INDEX" {
+        return String::new();
+    }
+    let range = format!("{base}..{head}");
+    let args = ["log", "--reverse", "--no-color", "--format=%h %s%n%w(0,2,2)%b", &range];
+    let log = run_git_lossy(&target.repo_root, &args).unwrap_or_default();
+    log.chars().take(max_chars).collect()
+}
+
+/// The revision arguments for reading history up to the reviewed version.
+fn history_rev(target: &DiffTarget) -> Option<&str> {
+    target.head_ref.as_deref().filter(|h| *h != ":INDEX")
+}
+
+/// The commit that last touched a line of the reviewed version.
+pub fn line_origin(target: &DiffTarget, file: &str, line: usize) -> Option<Origin> {
+    let range = format!("{line},{line}");
+    let mut args = vec!["blame", "--porcelain", "-L", &range];
+    args.extend(history_rev(target));
+    args.extend(["--", file]);
+    let blame = run_git_lossy(&target.repo_root, &args).ok()?;
+    let sha = blame.split_whitespace().next()?;
+    if sha.bytes().all(|b| b == b'0') {
+        let subject = "not committed yet".to_string();
+        return Some(Origin { commit: String::new(), subject, in_change: true });
+    }
+    let subject = blame.lines().find_map(|l| l.strip_prefix("summary "))?.to_string();
+    let in_change = target.base_ref.as_deref().is_some_and(|base| {
+        run_git(&target.repo_root, &["merge-base", "--is-ancestor", sha, base]).is_err()
+    });
+    Some(Origin { commit: sha.chars().take(9).collect(), subject, in_change })
+}
+
+/// How the lines around one came to be: the last commits touching them, with their edits there.
+pub fn line_history(target: &DiffTarget, file: &str, line: usize, max_chars: usize) -> String {
+    let lines = read_file_at_target(target, file).map_or(0, |text| text.lines().count());
+    let range = format!("-L{},{}:{file}", line.saturating_sub(4).max(1), (line + 4).min(lines.max(line)));
+    let mut args = vec!["log", "--no-color", "-n", "5", "--format=commit %h %s%n%w(0,2,2)%b", &range];
+    args.extend(history_rev(target));
+    let log = run_git_lossy(&target.repo_root, &args).unwrap_or_default();
+    log.chars().take(max_chars).collect()
 }
 
 /// Reads a single file at `head_ref` (git commit, `:INDEX`, or working tree when `head_ref` is `None`).
