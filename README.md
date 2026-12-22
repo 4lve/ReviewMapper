@@ -44,7 +44,7 @@ Reviewed marks are stored under `.git/review-mapper` and reopen when that code c
 
 ## AI
 
-Optional, through the `claude` or `agy` CLI, and only when you ask. `--ai none` turns it off.
+Optional, through the `claude` CLI (or `agy` if `claude` isn't installed), and only when you ask. `--ai agy` picks `agy`, `--ai none` turns it off.
 
 - `C` groups the stories into concepts (tab `3`), still in call order, picks the key
   changes, and marks possible defects under the line they're about. Results are cached per diff.

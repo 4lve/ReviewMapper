@@ -51,10 +51,10 @@ pub fn create_backend(kind: AiBackendKind) -> Option<Arc<dyn AiBackend>> {
         AiBackendKind::Agy => Some(Arc::new(cli::AgyBackend::new())),
         AiBackendKind::Claude => Some(Arc::new(cli::ClaudeBackend::new())),
         AiBackendKind::Auto => {
-            if cli::binary_exists("agy") {
-                Some(Arc::new(cli::AgyBackend::new()))
-            } else if cli::binary_exists("claude") {
+            if cli::binary_exists("claude") {
                 Some(Arc::new(cli::ClaudeBackend::new()))
+            } else if cli::binary_exists("agy") {
+                Some(Arc::new(cli::AgyBackend::new()))
             } else {
                 None
             }
