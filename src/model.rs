@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{HashMap, HashSet, BTreeMap};
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -516,6 +516,16 @@ pub struct AiEnrichment {
     pub key_steps: HashMap<ItemId, KeyNote>,
 }
 
+impl AiEnrichment {
+    /// The key changes: what the AI picked and what it flagged. Empty when it picked nothing.
+    pub fn key_set(&self) -> HashSet<ItemId> {
+        if self.key_steps.is_empty() {
+            return HashSet::new();
+        }
+        self.key_steps.keys().chain(self.risk_flags.keys()).copied().collect()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KeyNote {
     pub line: Option<usize>,
@@ -576,8 +586,6 @@ pub struct ReviewMap {
     pub edges: Vec<GraphEdge>,
     /// Entry points with the changed code they run, in call order.
     pub stories: Vec<FlowStory>,
-    /// The items to read when there's no time for all of them, in story order.
-    pub key_items: Vec<ItemId>,
     /// Item IDs sorted in guided reading order.
     pub reading_order: Vec<ItemId>,
     pub stats: MapStats,

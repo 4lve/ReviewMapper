@@ -1,12 +1,13 @@
 //! Plain-text rendering of the stories for pipes, terminals without a TUI, and other tools.
 
+use std::collections::HashSet;
 use std::fmt::Write;
 
 use crate::flow::keep_steps;
-use crate::model::{DiffLineKind, FlowStep, ReviewItem, ReviewMap};
+use crate::model::{DiffLineKind, FlowStep, ItemId, ReviewItem, ReviewMap};
 
-pub fn render(map: &ReviewMap, with_code: bool, key_only: bool) -> String {
-    let key_only = key_only && !map.key_items.is_empty();
+/// `key` limits the output to those items.
+pub fn render(map: &ReviewMap, with_code: bool, key: Option<&HashSet<ItemId>>) -> String {
     let mut out = String::new();
     let s = &map.stats;
     let _ = writeln!(
@@ -19,7 +20,7 @@ pub fn render(map: &ReviewMap, with_code: bool, key_only: bool) -> String {
         map.stories.len()
     );
     for (i, story) in map.stories.iter().enumerate() {
-        let wanted = |s: &FlowStep| !key_only || map.key_items.contains(&s.item);
+        let wanted = |s: &FlowStep| key.is_none_or(|key| s.parts().any(|id| key.contains(&id)));
         let steps = keep_steps(&story.steps, wanted);
         if steps.is_empty() {
             continue;

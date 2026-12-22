@@ -30,7 +30,7 @@ review-mapper 1033 --dump --code # print the stories instead of opening the TUI
 | `g`, `[` | uses and users of the step, jump back |
 | `e`, `w`, `z` | whole functions, wrap, full width |
 | `R` | mark reviewed and go on |
-| `s` | only the key changes, about a fifth of the code (also `--key`) |
+| `s` | only the key changes, once the AI has picked them (also `--key`) |
 | `i` | the author's description |
 | `b` | on a stacked branch: include or leave out the branch below it |
 | `F1` | everything else |
@@ -38,9 +38,9 @@ review-mapper 1033 --dump --code # print the stories instead of opening the TUI
 The top rows say which view is open, what the AI is doing, and what is shown or filtered out. The
 footer names the pane your keys go to and what they do there.
 
-Short on time? `s` keeps only the code that matters most: core logic, locking, disk writes and
-changed behavior, spread over the whole change. These steps carry a `★` in the full view. After an
-AI run (`C`) the AI picks them instead, and says at the line what idea or rule the code relies on.
+Short on time? Let the AI look first (`C`), then `s` keeps only what it picked as key: the central
+ideas, and decisions that are costly to get wrong. These steps carry a `★` in the full view, with a
+note at the line saying what idea or rule the code relies on.
 
 Constants sit inside the code or type using them; the rest share one step per file and type.
 

@@ -7,7 +7,6 @@ use crate::git::{git_grep_functions, git_grep_rust_symbols};
 use crate::graph::{
     GraphInput, build_dependency_graph, call_delta, is_type_kind, trait_in_container,
 };
-use crate::key::key_items;
 use crate::lang::rust::is_noisy_ident;
 use crate::lang::{LanguageRegistry, normalize_whitespace};
 use crate::model::{
@@ -104,7 +103,6 @@ pub fn analyze_diff(
 
     let stories = build_stories(&items, &edges, &owners);
 
-    let key_items = key_items(&items, &stories);
 
     // Compute stats (including true git numstat totals)
     let stats = compute_stats(files.len(), git_additions, git_deletions, &items);
@@ -114,7 +112,6 @@ pub fn analyze_diff(
         items,
         edges,
         stories,
-        key_items,
         reading_order,
         stats,
     }

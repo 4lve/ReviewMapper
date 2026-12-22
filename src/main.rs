@@ -4,13 +4,13 @@ mod define;
 mod flow;
 mod git;
 mod graph;
-mod key;
 mod lang;
 mod model;
 mod outline;
 mod state_store;
 mod tui;
 
+use std::collections::HashSet;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
@@ -72,7 +72,7 @@ struct Cli {
     #[arg(long, requires = "dump")]
     code: bool,
 
-    /// Start with only the key changes, about a fifth of the code
+    /// Show only the key changes, once the AI has picked them (C in the TUI)
     #[arg(long)]
     key: bool,
 
@@ -107,7 +107,13 @@ fn main() -> Result<()> {
     }
 
     if cli.dump {
-        return print(&outline::render(&map, cli.code, cli.key));
+        let key = cli.key.then(|| state_store::load_cached_concepts(&map).map(|ai| ai.key_set()));
+        if key.as_ref().is_some_and(|k| k.as_ref().is_none_or(HashSet::is_empty)) {
+            anyhow::bail!(
+                "The AI hasn't picked key changes for this yet. Open it without --dump and press C."
+            );
+        }
+        return print(&outline::render(&map, cli.code, key.flatten().as_ref()));
     }
 
     tui::run_tui(map, cli.ai.into(), cli.key, &|spec| load(Some(spec.to_string()), false))

@@ -216,6 +216,8 @@ fn scope_spans(state: &AppState, explain: bool) -> Vec<Span<'static>> {
         left.push(pill("Everything", COLOR_CYAN));
         if key_count > 0 {
             left.push(off(&key_label));
+        } else if explain && state.ai.is_none() && state.ai_backend_name != "none" {
+            left.push(off("★ key changes once the AI has run"));
         }
     }
     if key_count > 0 || state.key_only {

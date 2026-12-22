@@ -644,3 +644,76 @@ fn is_aside(item: &ReviewItem) -> bool {
 fn is_behavior(item: &ReviewItem) -> bool {
     is_code(item) && !is_aside(item) && !is_type_kind(item.kind) && !item.is_constant()
 }
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::analyze::{AnalyzeOptions, analyze_diff};
+    use crate::model::{DiffTarget, FileStatus, RawFileDiff, RawHunk};
+
+    #[test]
+    fn constants_share_a_step() {
+        let src = "\
+pub struct Kind;
+impl Kind {
+    pub const A: u8 = 1;
+    pub const B: u8 = 2;
+}
+const LOOSE_ONE: u8 = 1;
+const LOOSE_TWO: u8 = 2;
+pub fn name() -> u8 {
+    1
+}
+pub fn store(path: &str, retries: u32) -> bool {
+    for attempt in 0..retries {
+        if std::fs::write(path, b\"x\").is_ok() {
+            return true;
+        }
+        if attempt == 3 {
+            return false;
+        }
+    }
+    false
+}
+";
+        let lines = src.lines().count();
+        let map = analyze_diff(
+            DiffTarget {
+                repo_root: PathBuf::from("."),
+                spec: "HEAD".into(),
+                base_ref: None,
+                head_ref: None,
+                title: "t".into(),
+                description: None,
+                other_base: None,
+            },
+            &[RawFileDiff {
+                old_path: None,
+                new_path: Some("src/kind.rs".into()),
+                status: FileStatus::Added,
+                old_content: None,
+                new_content: Some(src.into()),
+                is_binary: false,
+                hunks: vec![RawHunk {
+                    old_start: 0,
+                    old_count: 0,
+                    new_start: 1,
+                    new_count: lines,
+                    added_lines: (1..=lines).collect(),
+                    removed_lines: vec![],
+                }],
+            }],
+            &AnalyzeOptions {
+                scan_blast_radius: false,
+                max_blast_refs_per_item: 5,
+            },
+        );
+
+        let steps: Vec<_> = map.stories.iter().flat_map(|s| &s.steps).collect();
+        let labels: Vec<String> = steps.iter().map(|s| s.label(&map.items)).collect();
+        assert!(labels.contains(&"2 constants: LOOSE_ONE, LOOSE_TWO".to_string()), "{labels:?}");
+        let kind = steps.iter().find(|s| map.items[s.item].name == "Kind").unwrap();
+        assert_eq!(kind.attached.len(), 2, "{labels:?}");
+    }
+}

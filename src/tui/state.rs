@@ -220,11 +220,10 @@ impl ViewOption {
             }
             ViewOption::Tab(mode) => mode.order().into(),
             ViewOption::Everything => format!("all {} changes", state.map.items.len()),
-            ViewOption::KeyChanges => {
-                let by_ai = state.ai.as_ref().filter(|ai| !ai.key_steps.is_empty());
-                let picker = by_ai.map_or("size and risk", |ai| ai.backend.as_str());
+            ViewOption::KeyChanges => state.no_key_changes().unwrap_or_else(|| {
+                let picker = state.ai.as_ref().map_or("the AI", |ai| ai.backend.as_str());
                 format!("the {} that matter most, picked by {picker}", state.key_set().len())
-            }
+            }),
             ViewOption::Unreviewed => "leaves out what you marked with r".into(),
             ViewOption::Hazards => format!(
                 "locking, disk writes, unsafe, panics ({})",
@@ -571,11 +570,20 @@ impl AppState {
         items.fold((0, 0), |(a, d), i| (a + i.additions, d + i.deletions))
     }
 
-    /// The AI's picks and what it flagged when it has run, else the ones the tool ranks highest.
+    /// The key changes, which only the AI picks; empty until it has.
     pub fn key_set(&self) -> HashSet<ItemId> {
-        match self.ai.as_ref().filter(|ai| !ai.key_steps.is_empty()) {
-            Some(ai) => ai.key_steps.keys().chain(ai.risk_flags.keys()).copied().collect(),
-            None => self.map.key_items.iter().copied().collect(),
+        self.ai.as_ref().map(AiEnrichment::key_set).unwrap_or_default()
+    }
+
+    /// Why there are no key changes to show, if there aren't.
+    pub fn no_key_changes(&self) -> Option<String> {
+        let name = &self.ai_backend_name;
+        match &self.ai {
+            Some(ai) if ai.key_steps.is_empty() => Some(format!("{} picked none", ai.backend)),
+            Some(_) => None,
+            None if self.is_waiting() => Some(format!("{name} is still picking them")),
+            None if name == "none" => Some("need the AI, which is off".into()),
+            None => Some(format!("only after {name} has run, C starts it")),
         }
     }
 
@@ -682,12 +690,14 @@ impl AppState {
         self.ai = Some(answer);
         self.ai_run = AiRun::Idle;
         self.concept_focus = None;
+        let was_key_only = self.key_only;
+        self.key_only &= !self.key_set().is_empty();
         if self.group_mode == GroupMode::Concepts {
             self.rebuild_rows();
             // Start at the first concept's overview
             self.leave_code();
             self.select_row(0);
-        } else if self.key_only {
+        } else if was_key_only {
             // The AI's picks replace the ones shown
             self.rebuild_rows();
         } else if matches!(self.code_view, Some(CodeViewTarget::Story)) {
@@ -697,8 +707,8 @@ impl AppState {
     }
 
     pub fn toggle_key_only(&mut self) {
-        if !self.key_only && self.key_set().is_empty() {
-            self.status_toast = Some("No part of this change stands out, so all of it is shown".into());
+        if let Some(why) = self.no_key_changes() {
+            self.status_toast = Some(format!("Key changes: {why}"));
             return;
         }
         self.key_only = !self.key_only;

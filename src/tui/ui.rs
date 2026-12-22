@@ -905,7 +905,7 @@ fn render_help_modal(f: &mut Frame, scroll: &mut usize) {
         Line::from("  M                   Mark the whole story (on its heading)"),
         Line::from("  c                   Collapse / expand all stories"),
         Line::from("  n / t / u / !       Hide noise / hide tests / unreviewed / hazards only"),
-        Line::from("  s                   Only the key changes (★), about a fifth of the code"),
+        Line::from("  s                   Only the key changes (★), once the AI picked them (C)"),
         Line::from("  f                   Only this item and its neighbors"),
         Line::from("  /  (Esc clears)     Search names, paths and changed lines"),
         Line::from(""),
@@ -1168,6 +1168,11 @@ mod tests {
         let mut app = AppState::new(map, "claude".into());
         assert_eq!(app.esc_step(), None);
         assert!(screen(&mut app, 120, 30)[1].contains("AI not run  C ask claude"));
+
+        // Only the AI picks key changes
+        assert!(screen(&mut app, 120, 30)[2].contains("key changes once the AI has run"));
+        app.toggle_key_only();
+        assert!(!app.key_only && app.status_toast.take().is_some());
 
         app.group_mode = GroupMode::Concepts;
         app.rebuild_rows();
