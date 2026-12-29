@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ai::review::Review;
 use crate::model::{AiEnrichment, ItemId, ReviewMap};
+use crate::pr::Drafts;
 
 #[derive(Debug, Default, Serialize, Deserialize)]
 struct PersistedReviewState {
@@ -76,6 +77,41 @@ pub fn save_pattern(repo_root: &Path, entry: &str) -> Result<()> {
         fs::create_dir_all(parent)?;
     }
     fs::write(&path, text).with_context(|| format!("can't write {}", path.display()))
+}
+
+/// A file next to the other state for the reviewer to write in, as git does for commit messages.
+pub fn writing_path(repo_root: &Path, name: &str) -> Result<PathBuf> {
+    let dir = state_dir_path(repo_root).context("not a git repository")?;
+    fs::create_dir_all(&dir)?;
+    Ok(dir.join(name))
+}
+
+/// Unsent comments of every pull request, by its address.
+fn read_drafts(repo_root: &Path) -> Result<BTreeMap<String, Drafts>> {
+    let path = writing_path(repo_root, "drafts.json")?;
+    if !path.exists() {
+        return Ok(BTreeMap::new());
+    }
+    let raw = fs::read_to_string(&path)?;
+    serde_json::from_str(&raw).with_context(|| format!("can't read {}", path.display()))
+}
+
+pub fn load_drafts(repo_root: &Path, pull_url: &str) -> Result<Drafts> {
+    Ok(read_drafts(repo_root)?.remove(pull_url).unwrap_or_default())
+}
+
+/// Written by hand, so unlike the caches a failure is reported and never overwrites the file.
+pub fn save_drafts(repo_root: &Path, pull_url: &str, drafts: &Drafts) -> Result<()> {
+    let mut all = read_drafts(repo_root)?;
+    if drafts.comments.is_empty() && drafts.summary.is_empty() {
+        all.remove(pull_url);
+    } else {
+        all.insert(pull_url.to_string(), drafts.clone());
+    }
+    let partial = writing_path(repo_root, &format!("drafts.json.{}", std::process::id()))?;
+    fs::write(&partial, serde_json::to_string_pretty(&all)?)?;
+    fs::rename(&partial, writing_path(repo_root, "drafts.json")?)?;
+    Ok(())
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]

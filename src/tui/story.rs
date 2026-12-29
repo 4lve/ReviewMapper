@@ -21,6 +21,7 @@ use crate::tui::ui::{
 };
 
 const COLOR_HEADER: Color = Color::Rgb(34, 39, 50);
+const COLOR_RANGE: Color = Color::Rgb(48, 44, 66);
 /// Deeper calls stop indenting so the code keeps its width.
 const MAX_INDENT: usize = 5;
 
@@ -108,6 +109,7 @@ fn visible_lines(
     height: usize,
     focused: bool,
 ) -> Vec<(usize, Line<'static>)> {
+    let selection = state.selection();
     let mut out = Vec::with_capacity(height);
     for (i, row) in state.doc.rows.iter().enumerate().skip(state.code_scroll) {
         if out.len() >= height {
@@ -117,6 +119,8 @@ fn visible_lines(
         let on_cursor = focused && i == state.cursor;
         let fill = if on_cursor {
             Some(COLOR_SELECTED)
+        } else if selection.is_some_and(|(first, last)| (first..=last).contains(&i)) {
+            Some(COLOR_RANGE)
         } else {
             matches!(row.line, DocLine::Header).then_some(COLOR_HEADER)
         };
@@ -177,6 +181,9 @@ fn render_row(state: &AppState, index: usize, row: &DocRow) -> Line<'static> {
                 format!("     {text}"),
                 Style::default().fg(color),
             ));
+        }
+        DocLine::Draft(_, text) => {
+            spans.push(Span::styled(format!("     {text}"), Style::default().fg(COLOR_PURPLE)));
         }
         DocLine::Folded(why) => {
             spans.push(Span::styled(format!("     ▸ {why}"), muted));

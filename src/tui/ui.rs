@@ -12,6 +12,7 @@ use crate::tui::chrome::{
 use crate::model::{ImpactCategory, ReviewItem, StoryKind, SymbolKind};
 use crate::tui::highlight::highlight_plain_code_line;
 use crate::tui::markdown::render_markdown;
+use crate::tui::pr::render_panel;
 use crate::tui::story::{
     change_color, hazard_color, render_description, render_peek, render_story_pane,
     severity_color,
@@ -86,8 +87,11 @@ pub fn render(f: &mut Frame, state: &mut AppState) {
     if let ModalState::Options { selected } = state.modal {
         render_options(f, state, selected);
     }
+    if let ModalState::Submit { selected } = state.modal {
+        render_panel(f, state, selected);
+    }
     match &mut state.modal {
-        ModalState::None | ModalState::Options { .. } => {}
+        ModalState::None | ModalState::Options { .. } | ModalState::Submit { .. } => {}
         ModalState::Help { scroll } => render_help_modal(f, scroll),
         ModalState::Links {
             choices,
@@ -920,6 +924,13 @@ fn render_help_modal(f: &mut Frame, scroll: &mut usize) {
         Line::from("  f                   Only this item and its neighbors"),
         Line::from("  /  (Esc clears)     Search names, paths and changed lines"),
         Line::from(""),
+        help_heading("Commenting on a pull request"),
+        Line::from("  m                   Comment on the line, or edit your comment (✎)"),
+        Line::from("  V                   Select lines from here, for m or E"),
+        Line::from("  E                   Suggest other code for the line or selection"),
+        Line::from("  D                   Delete your comment under the cursor"),
+        Line::from("  S                   The review: read it over, pick a verdict, post it"),
+        Line::from(""),
         Line::from(Span::styled(
             "AI & herdr-core",
             Style::default()
@@ -1075,6 +1086,7 @@ mod tests {
                 title: "feat: test render".into(),
                 description: None,
                 other_base: None,
+                pull: None,
             },
             &[file],
             &AnalyzeOptions {
@@ -1174,6 +1186,7 @@ mod tests {
                 title: "test".into(),
                 description: None,
                 other_base: None,
+                pull: None,
             },
             &[],
             &AnalyzeOptions {
@@ -1233,6 +1246,7 @@ mod tests {
                 title: "test".into(),
                 description: None,
                 other_base: None,
+                pull: None,
             },
             &[],
             &AnalyzeOptions {
@@ -1330,6 +1344,7 @@ mod tests {
                 title: "test".into(),
                 description: None,
                 other_base: None,
+                pull: None,
             },
             &[],
             &AnalyzeOptions {

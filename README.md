@@ -47,6 +47,26 @@ Constants sit inside the code or type using them; the rest share one step per fi
 Underlined names are changed by the same diff; `↓`, `↑` and `→ story 3` say where to read them.
 Reviewed marks are stored under `.git/review-mapper` and reopen when that code changes again.
 
+## Commenting on a pull request
+
+When you review a PR, you can write its review here and post it to GitHub.
+
+| Key | |
+| --- | --- |
+| `m` | comment on the line under the cursor, or edit your comment there |
+| `V` | select lines, for a comment or suggestion on all of them |
+| `E` | suggest other code: edit the lines, and the author can apply it on GitHub |
+| `D` | delete your comment under the cursor (twice) |
+| `S` | the review: read it over, write a summary, pick a verdict, and post it with `P` (twice) |
+
+You write in `$EDITOR`. Comments show up under their line (`✎`) and stay in `.git/review-mapper/drafts.json`
+until you post them; everything then goes out as one review. If the PR gets new commits, your comments
+move along with their lines the next time you open it. If the lines are gone, the comment is kept but not
+posted.
+
+GitHub only takes comments within three lines of a change. Further away, the comment goes on the file and
+names the lines, and suggestions aren't possible.
+
 ## AI
 
 Optional, through the `claude` CLI (or `agy` if `claude` isn't installed), and only when you ask. `--ai agy` picks `agy`, `--ai none` turns it off.

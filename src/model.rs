@@ -22,6 +22,21 @@ pub struct DiffTarget {
     /// Another useful base for the same head, such as the branch this one is stacked on.
     #[serde(default)]
     pub other_base: Option<OtherBase>,
+    /// The GitHub pull request under review, if that's what was asked for.
+    #[serde(default)]
+    pub pull: Option<PullRef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PullRef {
+    pub host: String,
+    /// `owner/name` of the repository it's in.
+    pub slug: String,
+    pub number: u64,
+    pub url: String,
+    /// The commits GitHub compares: the merge base and the head.
+    pub base: String,
+    pub head: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

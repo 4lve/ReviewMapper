@@ -14,7 +14,9 @@ use serde::Deserialize;
 
 use crate::ai::review::{Checks, Finding, Fix, Lessons, Review, Scope};
 use crate::fix;
+use crate::pr;
 use crate::model::{
+    PullRef,
     AiConcept, AiEnrichment, ChangeKind, DiffLineKind, DiffTarget, FlowStep, FlowStory, ImpactCategory, ItemId, KeyNote,
     ReviewItem, ReviewMap, RiskFlag, RiskSeverity, StoryKind,
 };
@@ -92,6 +94,9 @@ pub enum WorkerEvent {
     ChecksDone(Result<Checks, String>),
     HerdrTerminals(Result<Vec<HerdrTerminal>, String>),
     HerdrSent(Result<String, String>),
+    PullChecked(Result<pr::Status, String>),
+    /// The address of the review on GitHub.
+    PullPosted(Result<String, String>),
 }
 
 pub struct AsyncBridge {
@@ -195,6 +200,28 @@ impl AsyncBridge {
         thread::spawn(move || {
             let res = fix::check(&map.target.repo_root, &name, &fix);
             let _ = tx.send(WorkerEvent::ChecksDone(res.map_err(|e| format!("{e:#}"))));
+        });
+    }
+
+    pub fn trigger_pull_status(&self, pull: PullRef) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = pr::status(&pull).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(WorkerEvent::PullChecked(res));
+        });
+    }
+
+    pub fn trigger_pull_review(
+        &self,
+        pull: PullRef,
+        summary: String,
+        verdict: pr::Verdict,
+        drafts: Vec<pr::Draft>,
+    ) {
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let res = pr::post(&pull, &summary, verdict, &drafts).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(WorkerEvent::PullPosted(res));
         });
     }
 
@@ -659,6 +686,7 @@ fn test_write_entry() {
                 title: "test".into(),
                 description: None,
                 other_base: None,
+                pull: None,
             },
             &[file],
             &AnalyzeOptions {

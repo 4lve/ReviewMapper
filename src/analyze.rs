@@ -1799,6 +1799,7 @@ fn encode_chunk(data: &ChunkData) -> bool {
             title: "test".into(),
             description: None,
             other_base: None,
+            pull: None,
         };
 
         let map = analyze_diff(
@@ -1880,6 +1881,7 @@ fn encode_chunk(data: &ChunkData) -> bool {
             title: "move-test".into(),
             description: None,
             other_base: None,
+            pull: None,
         };
 
         let map = analyze_diff(

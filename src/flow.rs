@@ -687,6 +687,7 @@ pub fn store(path: &str, retries: u32) -> bool {
                 title: "t".into(),
                 description: None,
                 other_base: None,
+                pull: None,
             },
             &[RawFileDiff {
                 old_path: None,

@@ -2,6 +2,7 @@ pub mod chrome;
 pub mod doc;
 pub mod highlight;
 pub mod markdown;
+pub mod pr;
 pub mod review;
 pub mod state;
 pub mod story;
@@ -48,6 +49,8 @@ enum ExternalAction {
         path: PathBuf,
         line: usize,
     },
+    /// Write a comment in the editor
+    Write(pr::Writing),
     /// Continue in the AI's own terminal app
     OpenChat(Launch),
 }
@@ -77,7 +80,11 @@ pub fn run_tui(
     let res = loop {
         match run_event_loop(&mut terminal, &mut app, &bridge) {
             Ok(Some(spec)) => match load(&spec) {
-                Ok(map) => {
+                Ok(mut map) => {
+                    // The PR's head against another base is still the PR
+                    if map.target.head_ref == app.map.target.head_ref {
+                        map.target.pull = map.target.pull.or(app.map.target.pull.clone());
+                    }
                     stop_running();
                     // A fresh channel, so late answers about the old diff go nowhere
                     bridge = AsyncBridge::new(backend.clone());
@@ -147,7 +154,10 @@ fn run_event_loop(
                                 return Ok(Some(spec));
                             }
                             ExternalAction::OpenEditor { path, line } => {
-                                open_in_editor(terminal, &path, line);
+                                let _ = open_in_editor(terminal, &path, line, false);
+                            }
+                            ExternalAction::Write(writing) => {
+                                pr::write(app, writing, |path| open_in_editor(terminal, path, 1, true));
                             }
                             ExternalAction::OpenChat(chat) => {
                                 match with_terminal_released(terminal, || chat.run()) {
@@ -173,7 +183,8 @@ fn open_in_editor(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     abs_path: &std::path::Path,
     line: usize,
-) {
+    wait: bool,
+) -> Result<(), String> {
     let editor = env::var("VISUAL")
         .or_else(|_| env::var("EDITOR"))
         .unwrap_or_else(|_| "vi".to_string());
@@ -182,6 +193,7 @@ fn open_in_editor(
     let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
     let _ = terminal.show_cursor();
 
+    let mut result = Ok(());
     let mut parts = editor.split_whitespace();
     if let Some(bin) = parts.next() {
         let mut cmd = Command::new(bin);
@@ -197,6 +209,10 @@ fn open_in_editor(
                 cmd.arg(format!("+{line}")).arg(abs_path);
             }
             "code" | "cursor" | "zed" => {
+                if wait {
+                    // They return at once otherwise, before anything is written
+                    cmd.arg("--wait");
+                }
                 cmd.arg("--goto")
                     .arg(format!("{}:{line}", abs_path.display()));
             }
@@ -204,12 +220,17 @@ fn open_in_editor(
                 cmd.arg(abs_path);
             }
         }
-        let _ = cmd.status();
+        result = match cmd.status() {
+            Ok(status) if status.success() => Ok(()),
+            Ok(_) => Err(format!("{bin} ended with an error, so nothing was changed")),
+            Err(e) => Err(format!("Can't start {bin}: {e}")),
+        };
     }
 
     let _ = enable_raw_mode();
     let _ = execute!(terminal.backend_mut(), EnterAlternateScreen);
     let _ = terminal.clear();
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -296,6 +317,13 @@ fn drain_worker_events(app: &mut AppState, bridge: &AsyncBridge) -> bool {
                     }
                 }
             }
+            WorkerEvent::PullChecked(res) => {
+                app.pull.check = match res {
+                    Ok(status) => pr::Check::Known(status),
+                    Err(why) => pr::Check::Failed(why),
+                };
+            }
+            WorkerEvent::PullPosted(res) => pr::posted(app, res),
             WorkerEvent::HerdrSent(res) => match res {
                 Ok(msg) => app.status_toast = Some(msg),
                 Err(err) => app.status_toast = Some(format!("hc send error: {err}")),
@@ -315,6 +343,11 @@ fn handle_key(
     let confirmed = app.confirm.take() == Some(key.code);
 
     if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if app.pull.posting && !confirmed {
+            app.confirm = Some(key.code);
+            app.status_toast = Some("Still posting your review. Ctrl+c again quits anyway".into());
+            return None;
+        }
         app.should_quit = true;
         return None;
     }
@@ -351,6 +384,7 @@ fn handle_key(
             return None;
         }
         ModalState::Peek { .. } => return handle_peek_key(app, key),
+        ModalState::Submit { .. } => return pr::handle_panel_key(app, bridge, key, confirmed),
         ModalState::Description { scroll } => {
             match key.code {
                 KeyCode::Esc | KeyCode::Char('q' | 'i') => app.modal = ModalState::None,
@@ -780,6 +814,9 @@ fn handle_key(
             Some(other) => return Some(ExternalAction::Load(other.spec.clone())),
             None => app.status_toast = Some("This change isn't stacked on another branch".into()),
         },
+        KeyCode::Char(c @ ('m' | 'E' | 'D' | 'S' | 'V')) => {
+            return pr::handle_key(app, bridge, c, confirmed);
+        }
         KeyCode::Char('J') => app.jump_step(true),
         KeyCode::Char('K') => app.jump_step(false),
         KeyCode::Char('i') if !app.ai_drawer_open => {

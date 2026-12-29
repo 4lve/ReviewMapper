@@ -7,6 +7,7 @@ use crate::model::{
     ChangeKind, DiffLine, DiffLineKind, EdgeKind, FlowStep, ImpactCategory, ItemId, ReviewItem,
     KeyNote, ReviewMap, RiskFlag, RiskSeverity,
 };
+use crate::pr::{Draft, Side};
 
 /// Deleted bodies longer than this start folded.
 const DELETED_PREVIEW_LINES: usize = 8;
@@ -34,6 +35,8 @@ pub enum DocLine {
         index: usize,
     },
     Folded(String),
+    /// Part of the reviewer's own unsent comment, by its index.
+    Draft(usize, String),
     Blank,
 }
 
@@ -62,6 +65,18 @@ pub struct DocOptions<'a> {
     pub flags: &'a HashMap<ItemId, Vec<RiskFlag>>,
     /// Why the AI thinks a step matters.
     pub key: &'a HashMap<ItemId, KeyNote>,
+    /// The reviewer's comments that fit this version of the code.
+    pub drafts: &'a [(usize, Draft)],
+}
+
+/// Whether a comment ends at this line; like on GitHub, that's where it's shown.
+pub fn ends_at(draft: &Draft, item: &ReviewItem, line: &DiffLine) -> bool {
+    let number = match draft.side {
+        Side::Left if line.kind == DiffLineKind::Removed => line.old_line,
+        Side::Left => None,
+        Side::Right => line.new_line,
+    };
+    item.file_path == draft.path && number == Some(draft.end)
 }
 
 pub fn diff_of(item: &ReviewItem, full: bool) -> &[DiffLine] {
@@ -116,6 +131,25 @@ impl Doc {
         }
     }
 
+    fn push_draft(&mut self, step: Option<ItemId>, depth: usize, index: usize, draft: &Draft) {
+        let mut rows = Vec::new();
+        let mut in_code = false;
+        for line in draft.body.lines() {
+            if line.starts_with("```") {
+                in_code = !in_code;
+                rows.extend(line.ends_with("suggestion").then(|| "suggestion:".to_string()));
+            } else if in_code {
+                rows.push(format!("  {line}"));
+            } else {
+                rows.extend(wrap_words(line, NOTE_WIDTH));
+            }
+        }
+        for (i, row) in rows.into_iter().enumerate() {
+            let text = if i == 0 { format!("✎ You: {row}") } else { format!("       {row}") };
+            self.push(step, depth, DocLine::Draft(index, text));
+        }
+    }
+
     fn push_step(
         &mut self,
         map: &ReviewMap,
@@ -158,6 +192,18 @@ impl Doc {
         for note in ai_notes.iter().filter(|n| folded.is_some() || n.line.is_none()) {
             self.push_ai_note(id, step.depth, note);
         }
+        // The same goes for the reviewer's comments
+        for part in step.parts().map(|p| &map.items[p]) {
+            let shown = |d: &Draft| {
+                folded.is_none() && diff_of(part, opts.full).iter().any(|l| ends_at(d, part, l))
+            };
+            let hidden = |d: &Draft| {
+                part.full_diff_lines.iter().any(|l| ends_at(d, part, l)) && !shown(d)
+            };
+            for (index, draft) in opts.drafts.iter().filter(|(_, d)| hidden(d)) {
+                self.push_draft(id, step.depth, *index, draft);
+            }
+        }
         if let Some(why) = folded {
             self.push(id, step.depth, DocLine::Folded(why));
         } else {
@@ -169,6 +215,10 @@ impl Doc {
                     };
                     for note in ai_notes.iter().filter(here) {
                         self.push_ai_note(id, step.depth, note);
+                    }
+                    let here = |d: &Draft| ends_at(d, &map.items[part], line);
+                    for (index, draft) in opts.drafts.iter().filter(|(_, d)| here(d)) {
+                        self.push_draft(id, step.depth, *index, draft);
                     }
                 }
             }
@@ -210,7 +260,7 @@ impl<'a> AiNote<'a> {
 const NOTE_WIDTH: usize = 62;
 
 /// Breaks at spaces so notes stay readable without wrapping the code pane.
-fn wrap_words(text: &str, width: usize) -> Vec<String> {
+pub fn wrap_words(text: &str, width: usize) -> Vec<String> {
     let mut rows = vec![String::new()];
     for word in text.split_whitespace() {
         let row = rows.last_mut().expect("starts with one row");
@@ -418,6 +468,7 @@ pub fn entry(job: &Job) -> u32 {
             title: "test".into(),
             description: None,
             other_base: None,
+            pull: None,
         };
         let options = AnalyzeOptions {
             scan_blast_radius: false,
@@ -481,6 +532,7 @@ pub fn entry(job: &Job) -> u32 {
                 folds,
                 flags: &flags,
                 key: &HashMap::new(),
+                drafts: &[],
             };
             let doc = Doc::build(&map, std::slice::from_ref(&step), &options);
             // Under line 18 when it's visible, and never lost to a fold

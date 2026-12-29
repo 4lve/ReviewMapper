@@ -15,6 +15,8 @@ use crate::model::{
 use crate::flow::{group_constants, keep_steps};
 use crate::outline::tree_prefixes_for;
 use crate::state_store::{load_cached_concepts, load_review, load_reviewed_items, save_reviewed_items};
+use crate::tui::chrome::count;
+use crate::tui::pr::PullPanel;
 use crate::tui::review::{ReviewPanel, all_flags};
 use crate::tui::doc::{Doc, DocLine, DocOptions, DocRow, LinkIndex, diff_of};
 use crate::tui::ui::truncate_str;
@@ -96,6 +98,7 @@ pub enum AiRun {
 /// What Esc undoes, innermost first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscStep {
+    Selection,
     AiFullScreen,
     AiDrawer,
     FullWidth,
@@ -109,6 +112,7 @@ pub enum EscStep {
 impl EscStep {
     pub fn label(self) -> &'static str {
         match self {
+            EscStep::Selection => "stop selecting",
             EscStep::AiFullScreen => "leave full screen",
             EscStep::AiDrawer => "close answers",
             EscStep::FullWidth => "show outline",
@@ -351,6 +355,10 @@ pub enum ModalState {
     Description {
         scroll: usize,
     },
+    /// The review to post, with the comment the keys act on.
+    Submit {
+        selected: usize,
+    },
     HerdrSend {
         terminals: Vec<HerdrTerminal>,
         selected_terminal: usize,
@@ -416,6 +424,10 @@ pub struct AppState {
     doc_key: String,
     /// Row of `doc` the reader is on.
     pub cursor: usize,
+    /// The other end of the selected lines, a row of `doc` as well.
+    pub select_from: Option<usize>,
+    /// The reviewer's comments on the pull request.
+    pub pull: PullPanel,
     /// Visible height of the code pane, as of the last frame.
     pub code_height: usize,
     pub links: LinkIndex,
@@ -449,6 +461,7 @@ impl AppState {
         let reviewed = load_reviewed_items(&map);
         let cached_ai = load_cached_concepts(&map);
         let review = ReviewPanel::new(load_review(&map));
+        let (pull, drafts_error) = PullPanel::new(&map.target);
         let mut collapsed_groups = HashSet::new();
 
         // Skimmable stories start closed; on big changes the outline starts as a list of stories
@@ -481,8 +494,12 @@ impl AppState {
             }
         };
         let described = map.target.description.is_some();
-        let startup_msg =
-            restored.or(described.then(|| "i shows the author's description".to_string()));
+        let unsent = pull.drafts.comments.len();
+        let unsent = (unsent > 0).then(|| format!("{}, S shows them", count(unsent, "unsent comment")));
+        let startup_msg = drafts_error
+            .or(unsent)
+            .or(restored)
+            .or(described.then(|| "i shows the author's description".to_string()));
 
         let mut state = Self {
             map: Arc::new(map),
@@ -519,6 +536,8 @@ impl AppState {
             doc: Doc::default(),
             doc_key: String::new(),
             cursor: 0,
+            select_from: None,
+            pull,
             code_height: 40,
             links,
             folds: HashMap::new(),
@@ -549,10 +568,37 @@ impl AppState {
     /// Shows what the AI flags now in the code.
     pub fn refresh_flags(&mut self) {
         self.flags = all_flags(self);
+        self.refresh_code();
+    }
+
+    /// Lays the code out again after something shown in it changed.
+    pub fn refresh_code(&mut self) {
         if self.group_mode != GroupMode::Review
             && matches!(self.code_view, Some(CodeViewTarget::Story))
         {
+            // The line itself, since an old and a new one can have the same number
+            let code = |row: &DocRow| match row.line {
+                DocLine::Code { item, index } => Some((row.step, item, index)),
+                _ => None,
+            };
+            let above = self.doc.rows.iter().take(self.cursor + 1).rev();
+            let on_text = matches!(
+                self.doc.rows.get(self.cursor).map(|r| &r.line),
+                Some(DocLine::Code { .. } | DocLine::Draft(..))
+            );
+            let line = above.take_while(|r| !matches!(r.line, DocLine::Header)).find_map(code);
+            let offset = self.cursor.saturating_sub(self.code_scroll);
             self.rebuild_doc();
+            let same = |row: &DocRow| code(row).is_some_and(|c| Some(c) == line);
+            if let Some(row) = self.doc.rows.iter().position(same).filter(|_| on_text) {
+                self.cursor = row;
+                self.code_scroll = row.saturating_sub(offset);
+            }
+        } else if !self.rows.is_empty() {
+            // Something else is open, but going back must not show what is gone
+            self.doc_key.clear();
+            self.refresh_doc();
+            self.cursor = self.cursor.min(self.doc.rows.len().saturating_sub(1));
         }
         self.dirty = true;
     }
@@ -694,6 +740,7 @@ impl AppState {
         // The review tab doesn't show what filters hide
         let code = self.group_mode != GroupMode::Review;
         let steps = [
+            (self.selection().is_some(), EscStep::Selection),
             (self.ai_drawer_open && self.zoom_ai_drawer, EscStep::AiFullScreen),
             (self.ai_drawer_open, EscStep::AiDrawer),
             (!code && self.zoom_code, EscStep::FullWidth),
@@ -715,6 +762,7 @@ impl AppState {
             return;
         };
         match step {
+            EscStep::Selection => self.select_from = None,
             EscStep::AiFullScreen => self.zoom_ai_drawer = false,
             EscStep::AiDrawer => {
                 self.ai_drawer_open = false;
@@ -1083,6 +1131,8 @@ impl AppState {
             return;
         }
         let no_key = HashMap::new();
+        let drafts = self.pull.visible(&self.map.target);
+        self.select_from = None;
         self.doc = Doc::build(
             &self.map,
             steps,
@@ -1094,6 +1144,7 @@ impl AppState {
                 folds: &self.folds,
                 flags: &self.flags,
                 key: self.ai.as_ref().map_or(&no_key, |ai| &ai.key_steps),
+                drafts: &drafts,
             },
         );
         self.doc_key = key.clone();
@@ -1876,6 +1927,13 @@ impl AppState {
         self.dirty = true;
     }
 
+    /// First and last selected row of the document.
+    pub fn selection(&self) -> Option<(usize, usize)> {
+        let from = self.select_from?;
+        let shown = matches!(self.code_view, Some(CodeViewTarget::Story));
+        shown.then(|| (from.min(self.cursor), from.max(self.cursor)))
+    }
+
     /// File line under the cursor in the new version (old version for removed lines).
     pub fn cursor_file_line(&self) -> Option<usize> {
         if self.group_mode == GroupMode::Review {
@@ -2020,6 +2078,7 @@ pub fn gamma() -> u32 { 3 }
                 title: "test".into(),
                 description: None,
                 other_base: None,
+                pull: None,
             },
             &[file],
             &AnalyzeOptions {

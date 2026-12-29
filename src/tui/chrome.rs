@@ -320,6 +320,22 @@ fn place_and_keys(state: &AppState) -> (String, Color, Keys) {
                 ],
             );
         }
+        ModalState::Submit { .. } if state.pull.posting => return popup("POSTING", &[]),
+        ModalState::Submit { .. } => {
+            return popup(
+                "REVIEW",
+                &[
+                    ("P", "post"),
+                    ("Tab", "verdict"),
+                    ("s", "summary"),
+                    ("j/k", "move"),
+                    ("Enter", "go there"),
+                    ("m", "edit"),
+                    ("D", "delete"),
+                    ("Esc", "close"),
+                ],
+            );
+        }
         ModalState::HerdrSend { .. } => {
             return popup(
                 "SEND",
@@ -397,11 +413,20 @@ fn place_and_keys(state: &AppState) -> (String, Color, Keys) {
         let list = [("j/k", "scroll"), ("Tab", "to outline"), ("}", "first story")];
         return ("OVERVIEW".into(), COLOR_ACCENT, keys(&list));
     }
+    if let Some((first, last)) = state.selection() {
+        let place = format!("SELECTED {}", count(last - first + 1, "row"));
+        let list = [("j/k", "more or less"), ("m", "comment"), ("E", "suggest other code")];
+        return (place, COLOR_YELLOW, keys(&list));
+    }
     let mut list = vec![("j/k", "line"), ("J/K", "step")];
     if let Some(what) = state.enter_action() {
         list.push(("Enter", what));
     }
     list.push(("R", "reviewed, next"));
+    if state.map.target.pull.is_some() {
+        list.push(("m", "comment"));
+        list.push(("S", "post review"));
+    }
     if ai != "none" {
         list.push(("?", "ask"));
     }

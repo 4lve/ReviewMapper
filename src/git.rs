@@ -8,7 +8,8 @@ use std::process::{Command, Stdio};
 use anyhow::{Context, Result, bail};
 
 use crate::ai::review::Origin;
-use crate::model::{DiffTarget, OtherBase, FileStatus, RawFileDiff, RawHunk};
+use crate::model::{DiffTarget, OtherBase, FileStatus, PullRef, RawFileDiff, RawHunk};
+use crate::pr::{PullFile, PullFiles};
 
 /// Empty git tree SHA used when diffing root commits or unborn HEADs.
 const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -36,13 +37,13 @@ enum ResolvedMode {
 
 pub fn load_git_diff(opts: &GitLoadOptions) -> Result<(DiffTarget, Vec<RawFileDiff>)> {
     let repo_root = resolve_repo_root(&opts.repo_path)?;
-    let pull = opts.target.as_deref().and_then(|t| pr_reference(&repo_root, t));
-    let (mode, spec, title, description) = match pull {
+    let asked = opts.target.as_deref().and_then(|t| pr_reference(&repo_root, t));
+    let (mode, spec, title, description, pull) = match asked {
         Some(pr) => resolve_pull_request(&repo_root, &pr)?,
         None => {
             let (mode, spec, title) = resolve_mode(&repo_root, opts)?;
             let description = describe(&repo_root, &mode, &spec);
-            (mode, spec, title, description)
+            (mode, spec, title, description, None)
         }
     };
 
@@ -73,6 +74,7 @@ pub fn load_git_diff(opts: &GitLoadOptions) -> Result<(DiffTarget, Vec<RawFileDi
         head_ref,
         title,
         description,
+        pull,
     };
 
     Ok((target, files))
@@ -373,7 +375,7 @@ struct PullRequest {
 fn resolve_pull_request(
     repo: &Path,
     pr: &str,
-) -> Result<(ResolvedMode, String, String, Option<String>)> {
+) -> Result<(ResolvedMode, String, String, Option<String>, Option<PullRef>)> {
     let out = Command::new("gh")
         .current_dir(repo)
         .args(["pr", "view", pr, "--json"])
@@ -397,16 +399,52 @@ fn resolve_pull_request(
     let base = run_git(repo, &["merge-base", &info.base_ref_oid, &info.head_ref_oid])
         .context("PR branch shares no history with its base")?;
 
+    let base = base.trim().to_string();
+    let head = info.head_ref_oid;
+    let pull = split_pull_url(&info.url).map(|(host, slug)| PullRef {
+        host,
+        slug,
+        number: info.number,
+        url: info.url.clone(),
+        base: base.clone(),
+        head: head.clone(),
+    });
+
     let body = info.body.replace("\r\n", "\n");
     Ok((
-        ResolvedMode::Range {
-            base: base.trim().to_string(),
-            head: info.head_ref_oid,
-        },
+        ResolvedMode::Range { base, head },
         format!("#{}", info.number),
         format!("#{} {}", info.number, info.title),
         (!body.trim().is_empty()).then(|| body.trim().to_string()),
+        pull,
     ))
+}
+
+/// `https://github.com/owner/name/pull/1` -> `github.com`, `owner/name`
+fn split_pull_url(url: &str) -> Option<(String, String)> {
+    let (repo, _) = url.strip_prefix("https://")?.split_once("/pull/")?;
+    let (host, slug) = repo.split_once('/')?;
+    Some((host.to_string(), slug.to_string()))
+}
+
+/// The PR's files with the hunks GitHub shows, which have three lines of context.
+pub fn pull_files(repo: &Path, pull: &PullRef) -> Result<PullFiles> {
+    let args = [
+        "-c", "core.quotePath=false", "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+        "--diff-algorithm=myers", "--inter-hunk-context=0", "--src-prefix=a/", "--dst-prefix=b/",
+        "-M", "-U3", &pull.base, &pull.head,
+    ];
+    let files = parse_unified_diff(&run_git_lossy(repo, &args)?);
+    let named = |f: RawFileDiff| {
+        let path = f.display_path().to_string();
+        (path, PullFile { old_path: f.old_path, hunks: f.hunks })
+    };
+    Ok(files.into_iter().map(named).collect())
+}
+
+/// A file as it is in a commit.
+pub fn read_file_at(repo: &Path, rev: &str, path: &str) -> Option<String> {
+    git_show_single(repo, &format!("{rev}:{path}"))
 }
 
 /// The configured remote for the repository a PR lives in, so its credentials are reused.

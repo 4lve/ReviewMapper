@@ -8,6 +8,7 @@ mod graph;
 mod lang;
 mod model;
 mod outline;
+mod pr;
 mod state_store;
 mod tui;
 

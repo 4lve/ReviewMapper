@@ -519,6 +519,7 @@ mod tests {
             title: "test".into(),
             description: None,
             other_base: None,
+            pull: None,
         }
     }
 
